@@ -1152,6 +1152,8 @@ patternProperties:
     description: MNT Research GmbH
   "^mobileye,.*":
     description: Mobileye Vision Technologies Ltd.
+  "^modecom,.*":
+    description: MODECOM
   "^modtronix,.*":
     description: Modtronix Engineering
   "^moortec,.*":
