@@ -86,6 +86,7 @@ struct mtk_wdt_dev {
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
+	bool legacy_regs;
 	const u8 *toprgu_sw_rst_tb;
 	int toprgu_sw_rst_num;
 };
@@ -94,6 +95,11 @@ struct mtk_wdt_data {
 	const u8 *toprgu_sw_rst_tb;
 	const int toprgu_sw_rst_num;
 	const bool has_swsysrst_en;
+	const bool legacy_regs;
+};
+
+static const struct mtk_wdt_data mt6577_data = {
+	.legacy_regs = true,
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -324,22 +330,45 @@ static int toprgu_register_reset_controller(struct platform_device *pdev,
 	return ret;
 }
 
+static u32 mtk_wdt_read_mode(struct mtk_wdt_dev *wdt)
+{
+	if (wdt->legacy_regs)
+		return readw(wdt->wdt_base + WDT_MODE);
+	return readl(wdt->wdt_base + WDT_MODE);
+}
+
+static void mtk_wdt_write(struct mtk_wdt_dev *wdt, u32 value, unsigned int reg)
+{
+	if (reg == WDT_MODE)
+		value |= wdt->legacy_regs ? 0x2200 : WDT_MODE_KEY;
+	if (wdt->legacy_regs)
+		writew(value, wdt->wdt_base + reg);
+	else
+		writel(value, wdt->wdt_base + reg);
+}
+
 static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 			   unsigned long action, void *data)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base;
 	u32 reg;
 
-	wdt_base = mtk_wdt->wdt_base;
+	if (mtk_wdt->legacy_regs)
+		mtk_wdt_write(mtk_wdt, WDT_RST_RELOAD, WDT_RST);
 
 	/* Enable reset in order to issue a system reset instead of an IRQ */
-	reg = readl(wdt_base + WDT_MODE);
+	reg = mtk_wdt_read_mode(mtk_wdt);
 	reg &= ~WDT_MODE_IRQ_EN;
-	writel(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);
+	if (mtk_wdt->legacy_regs) {
+		reg &= ~WDT_MODE_EN;
+		reg |= WDT_MODE_EXRST_EN | WDT_MODE_AUTO_START;
+	}
+	mtk_wdt_write(mtk_wdt, reg, WDT_MODE);
+	if (mtk_wdt->legacy_regs)
+		udelay(100);
 
 	while (1) {
-		writel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
+		mtk_wdt_write(mtk_wdt, WDT_SWRST_KEY, WDT_SWRST);
 		mdelay(5);
 	}
 
@@ -349,9 +378,8 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base = mtk_wdt->wdt_base;
 
-	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
+	mtk_wdt_write(mtk_wdt, WDT_RST_RELOAD, WDT_RST);
 
 	return 0;
 }
@@ -360,7 +388,6 @@ static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 				unsigned int timeout)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base = mtk_wdt->wdt_base;
 	u32 reg;
 
 	wdt_dev->timeout = timeout;
@@ -377,7 +404,7 @@ static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 	 */
 	reg = WDT_LENGTH_TIMEOUT((timeout - wdt_dev->pretimeout) << 6)
 			| WDT_LENGTH_KEY;
-	iowrite32(reg, wdt_base + WDT_LENGTH);
+	mtk_wdt_write(mtk_wdt, reg, WDT_LENGTH);
 
 	mtk_wdt_ping(wdt_dev);
 
@@ -387,15 +414,13 @@ static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base = mtk_wdt->wdt_base;
 	unsigned long flags;
 	u32 reg;
 
 	spin_lock_irqsave(&mtk_wdt->lock, flags);
-	reg = readl(wdt_base + WDT_MODE);
+	reg = mtk_wdt_read_mode(mtk_wdt);
 	reg &= ~WDT_MODE_EN;
-	reg |= WDT_MODE_KEY;
-	iowrite32(reg, wdt_base + WDT_MODE);
+	mtk_wdt_write(mtk_wdt, reg, WDT_MODE);
 	spin_unlock_irqrestore(&mtk_wdt->lock, flags);
 
 	return 0;
@@ -405,7 +430,6 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 {
 	u32 reg;
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base = mtk_wdt->wdt_base;
 	unsigned long flags;
 	int ret;
 
@@ -414,17 +438,21 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		return ret;
 
 	spin_lock_irqsave(&mtk_wdt->lock, flags);
-	reg = ioread32(wdt_base + WDT_MODE);
-	if (wdt_dev->pretimeout)
+	reg = mtk_wdt_read_mode(mtk_wdt);
+	if (mtk_wdt->legacy_regs) {
+		reg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_EXT_POL_HIGH);
+		reg |= WDT_MODE_EXRST_EN | WDT_MODE_AUTO_START;
+	} else if (wdt_dev->pretimeout) {
 		reg |= (WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
-	else
+	} else {
 		reg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
+	}
 	if (mtk_wdt->disable_wdt_extrst)
 		reg &= ~WDT_MODE_EXRST_EN;
 	if (mtk_wdt->reset_by_toprgu)
 		reg |= WDT_MODE_CNT_SEL;
-	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
-	iowrite32(reg, wdt_base + WDT_MODE);
+	reg |= WDT_MODE_EN;
+	mtk_wdt_write(mtk_wdt, reg, WDT_MODE);
 	spin_unlock_irqrestore(&mtk_wdt->lock, flags);
 
 	return 0;
@@ -433,18 +461,18 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 static void mtk_wdt_init(struct watchdog_device *wdt_dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base;
-
-	wdt_base = mtk_wdt->wdt_base;
 
 	/*
 	 * The bootloader may have left it in dual mode, where a timeout only
 	 * raises the bark IRQ and the reset comes one timeout later. Apply
 	 * this driver's mode instead, as mtk_wdt_start() does.
 	 */
-	if (readl(wdt_base + WDT_MODE) & WDT_MODE_EN) {
+	if (mtk_wdt_read_mode(mtk_wdt) & WDT_MODE_EN) {
 		set_bit(WDOG_HW_RUNNING, &wdt_dev->status);
-		mtk_wdt_start(wdt_dev);
+		if (mtk_wdt->legacy_regs)
+			mtk_wdt_set_timeout(wdt_dev, wdt_dev->timeout);
+		else
+			mtk_wdt_start(wdt_dev);
 	}
 }
 
@@ -455,6 +483,9 @@ static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
 	unsigned long flags;
 	u32 reg;
+
+	if (mtk_wdt->legacy_regs)
+		return -EOPNOTSUPP;
 
 	spin_lock_irqsave(&mtk_wdt->lock, flags);
 	reg = ioread32(wdt_base + WDT_MODE);
@@ -558,12 +589,14 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	spin_lock_init(&mtk_wdt->lock);
 
 	platform_set_drvdata(pdev, mtk_wdt);
+	wdt_data = of_device_get_match_data(dev);
+	mtk_wdt->legacy_regs = wdt_data && wdt_data->legacy_regs;
 
 	mtk_wdt->wdt_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mtk_wdt->wdt_base))
 		return PTR_ERR(mtk_wdt->wdt_base);
 
-	irq = platform_get_irq_optional(pdev, 0);
+	irq = mtk_wdt->legacy_regs ? -ENXIO : platform_get_irq_optional(pdev, 0);
 	if (irq > 0) {
 		err = devm_request_irq(&pdev->dev, irq, mtk_wdt_isr, IRQF_NO_AUTOEN,
 				       "wdt_bark", &mtk_wdt->wdt_dev);
@@ -583,6 +616,10 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->wdt_dev.timeout = WDT_MAX_TIMEOUT;
 	mtk_wdt->wdt_dev.max_hw_heartbeat_ms = WDT_MAX_TIMEOUT * 1000;
 	mtk_wdt->wdt_dev.min_timeout = WDT_MIN_TIMEOUT;
+	if (mtk_wdt->legacy_regs) {
+		mtk_wdt->wdt_dev.min_timeout = 1;
+		mtk_wdt->wdt_dev.max_timeout = WDT_MAX_TIMEOUT;
+	}
 	mtk_wdt->wdt_dev.parent = dev;
 
 	watchdog_init_timeout(&mtk_wdt->wdt_dev, timeout, dev);
@@ -597,8 +634,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->reset_by_toprgu =
 		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
 
-	wdt_data = of_device_get_match_data(dev);
-	if (wdt_data) {
+	if (wdt_data && wdt_data->toprgu_sw_rst_num) {
 		mtk_wdt->toprgu_sw_rst_num = wdt_data->toprgu_sw_rst_num;
 		mtk_wdt->toprgu_sw_rst_tb = wdt_data->toprgu_sw_rst_tb;
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
@@ -651,6 +687,7 @@ static int mtk_wdt_resume(struct device *dev)
 
 static const struct of_device_id mtk_wdt_dt_ids[] = {
 	{ .compatible = "mediatek,mt2712-wdt", .data = &mt2712_data },
+	{ .compatible = "mediatek,mt6577-wdt", .data = &mt6577_data },
 	{ .compatible = "mediatek,mt6589-wdt", .data = &mt6589_data },
 	{ .compatible = "mediatek,mt6735-wdt", .data = &mt6735_data },
 	{ .compatible = "mediatek,mt6768-wdt", .data = &mt6768_data },
