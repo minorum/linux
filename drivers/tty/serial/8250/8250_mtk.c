@@ -586,6 +586,10 @@ static int mtk8250_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, data);
 
+	err = pinctrl_select_default_state(&pdev->dev);
+	if (err)
+		return err;
+
 	data->uport = serial8250_register_8250_port(&uart);
 	if (IS_ERR(data->uport))
 		return PTR_ERR(data->uport);
