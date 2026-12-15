@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/mediatek,mt8377-mm2-power-controller.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8377 MMSYS2 Power Controller
+
+maintainers:
+  - Michal Andrzejczak <mit.mis@gmail.com>
+
+properties:
+  compatible:
+    const: mediatek,mt8377-mm2-power-controller
+
+  reg:
+    items:
+      - description: MMSYS2 power control register
+      - description: System power status register
+
+  clocks:
+    maxItems: 1
+
+  '#power-domain-cells':
+    const: 0
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - '#power-domain-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt8377-clk.h>
+
+    power-controller@c0006214 {
+        compatible = "mediatek,mt8377-mm2-power-controller";
+        reg = <0xc0006214 0x4>, <0xc0006520 0x4>;
+        clocks = <&apmixedsys CLK_MT8377_MM_PARENT>;
+        #power-domain-cells = <0>;
+    };

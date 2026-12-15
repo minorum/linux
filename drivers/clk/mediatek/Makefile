@@ -3,7 +3,7 @@ obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mtk.o clk-pll.o clk-gate.o clk-apmixed.
 obj-$(CONFIG_COMMON_CLK_MEDIATEK_FHCTL) += clk-fhctl.o clk-pllfh.o
 obj-$(CONFIG_COMMON_CLK_MT8377) += clk-mt8377.o
 obj-$(CONFIG_COMMON_CLK_MT8377_MIPI) += clk-mt8377-mipi.o
-obj-$(CONFIG_COMMON_CLK_MT8377_MMSYS) += clk-mt8377-mm.o
+obj-$(CONFIG_COMMON_CLK_MT8377_MMSYS) += clk-mt8377-mm.o clk-mt8377-mmsys2.o
 
 obj-$(CONFIG_COMMON_CLK_MT6735) += clk-mt6735-apmixedsys.o clk-mt6735-infracfg.o clk-mt6735-pericfg.o clk-mt6735-topckgen.o
 obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o

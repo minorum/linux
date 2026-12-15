@@ -43,6 +43,78 @@ static const struct clk_ops mt8377_mainpll_ops = {
 	.recalc_rate = mt8377_mainpll_rate,
 };
 
+#define MT8377_MDPLL_CON0		0x180
+#define MT8377_MDPLL_ON		0x1310
+#define MT8377_CKMUXSEL2		0xb0c
+#define MT8377_CKMUXSEL2_MM		GENMASK(15, 14)
+
+struct mt8377_mm_parent {
+	struct clk_hw hw;
+	void __iomem *base;
+};
+
+static int mt8377_mm_parent_prepare(struct clk_hw *hw)
+{
+	struct mt8377_mm_parent *clk = container_of(hw, struct mt8377_mm_parent, hw);
+
+	/*
+	 * DRAM and MM1 may already depend on this source. Adopt the
+	 * firmware configuration without retuning or stopping MDPLL.
+	 */
+	if (readw(clk->base + MT8377_MDPLL_CON0) != MT8377_MDPLL_ON ||
+	    (readw(clk->base + MT8377_CKMUXSEL2) & MT8377_CKMUXSEL2_MM) !=
+	    MT8377_CKMUXSEL2_MM)
+		return -EIO;
+
+	return 0;
+}
+
+static const struct clk_ops mt8377_mm_parent_ops = {
+	.prepare = mt8377_mm_parent_prepare,
+};
+
+#define MT8377_PLL_CON11		0x06c
+#define MT8377_PLL_CON11_G3D	GENMASK(11, 10)
+
+static int mt8377_g3d_parent_prepare(struct clk_hw *hw)
+{
+	struct mt8377_mm_parent *clk = container_of(hw, struct mt8377_mm_parent, hw);
+	void __iomem *reg = clk->base + MT8377_PLL_CON11;
+
+	writew(readw(reg) | MT8377_PLL_CON11_G3D, reg);
+
+	return (readw(reg) & MT8377_PLL_CON11_G3D) == MT8377_PLL_CON11_G3D ?
+		0 : -EIO;
+}
+
+static const struct clk_ops mt8377_g3d_parent_ops = {
+	.prepare = mt8377_g3d_parent_prepare,
+};
+
+static struct clk_hw *mt8377_register_mm_parent(struct device *dev,
+					       void __iomem *base,
+					       const struct clk_hw *parent)
+{
+	const struct clk_init_data init = {
+		.name = parent ? "mt8377_g3d_parent" : "mt8377_mm_parent",
+		.ops = parent ? &mt8377_g3d_parent_ops : &mt8377_mm_parent_ops,
+		.parent_hws = parent ? &parent : NULL,
+		.num_parents = !!parent,
+	};
+	struct mt8377_mm_parent *clk;
+	int ret;
+
+	clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
+	if (!clk)
+		return ERR_PTR(-ENOMEM);
+
+	clk->base = base;
+	clk->hw.init = &init;
+	ret = devm_clk_hw_register(dev, &clk->hw);
+
+	return ret ? ERR_PTR(ret) : &clk->hw;
+}
+
 struct mt8377_wpll {
 	struct clk_hw hw;
 	void __iomem *base;
@@ -382,7 +454,13 @@ static int mt8377_clk_probe(struct platform_device *pdev)
 		if (IS_ERR(base))
 			return PTR_ERR(base);
 		for (i = 1; i < count; i++) {
-			provider->hws[i] = mt8377_register_wpll(pdev, base, i - 1);
+			if (i == CLK_MT8377_MM_PARENT)
+				provider->hws[i] = mt8377_register_mm_parent(dev, base, NULL);
+			else if (i == CLK_MT8377_G3D_PARENT)
+				provider->hws[i] = mt8377_register_mm_parent(dev, base,
+						provider->hws[CLK_MT8377_MM_PARENT]);
+			else
+				provider->hws[i] = mt8377_register_wpll(pdev, base, i - 1);
 			if (IS_ERR(provider->hws[i]))
 				return PTR_ERR(provider->hws[i]);
 		}
