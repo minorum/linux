@@ -322,6 +322,29 @@
 			#clock-cells = <0>;
 		};
 
+		mm2: power-controller@c0006214 {
+			compatible = "mediatek,mt8377-mm2-power-controller";
+			reg = <0xc0006214 0x4>, <0xc0006520 0x4>;
+			clocks = <&apmixedsys CLK_MT8377_MM_PARENT>;
+			#power-domain-cells = <0>;
+		};
+
+		gpu@c2060000 {
+			compatible = "mediatek,mt8377-gpu", "img,powervr-sgx531";
+			reg = <0xc2060000 0x10000>;
+			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys2>;
+			power-domains = <&mm2>;
+		};
+
+		mmsys2: clock-controller@c20c0000 {
+			compatible = "mediatek,mt8377-mmsys2", "syscon";
+			reg = <0xc20c0000 0x1000>;
+			clocks = <&apmixedsys CLK_MT8377_G3D_PARENT>;
+			power-domains = <&mm2>;
+			#clock-cells = <0>;
+		};
+
 		mmsys: clock-controller@c2080000 {
 			compatible = "mediatek,mt8377-mmsys", "syscon";
 			reg = <0xc2080000 0x1000>;
