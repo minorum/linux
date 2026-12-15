@@ -1,0 +1,139 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright © 2026 Joseph Telaak */
+
+#ifndef PVRSGX_FW_H
+#define PVRSGX_FW_H
+
+#include <linux/bits.h>
+#include <linux/mutex.h>
+#include <linux/types.h>
+
+struct device;
+struct pvrsgx_device;
+struct pvrsgx_fw;
+struct seq_buf;
+
+enum sgx531_hostctl_phase {
+	SGX531_HOSTCTL_UNCHECKED,
+	SGX531_HOSTCTL_WAIT_READY,
+	SGX531_HOSTCTL_WAIT_COMMAND,
+	SGX531_HOSTCTL_WAIT_SECOND_COMMAND,
+	SGX531_HOSTCTL_COMMAND_COMPLETE,
+};
+
+/* Diagnostic-only quarantine. Published roots stay pinned across local resets. */
+struct sgx531_recovery_test {
+	struct mutex lock;
+	struct dentry *dir;
+	bool inject;
+	bool failed;
+	u32 cycles;
+	u32 count;
+	struct {
+		void *cpu;
+		dma_addr_t dma;
+		u8 digest[32];
+	} arenas[256];
+};
+
+int pvrsgx_sgx531_check_quarantine(struct sgx531_recovery_test *test);
+
+struct sgx531_hostctl_owner {
+	void *cpu;
+	dma_addr_t dma;
+	enum sgx531_hostctl_phase phase;
+	bool published;
+	bool detach_verified;
+	bool phase_trace;
+};
+
+struct sgx531_hostctl_observation {
+	int wait_result;
+	u64 command_seq;
+	unsigned int irq_generation;
+	u32 irq_status;
+	u32 irq_pending;
+	u32 bif_status;
+};
+
+#define SGX531_HOSTCTL_READY		0x531cc002
+#define SGX531_HOSTCTL_RECEIPT		0x531cc001
+#define SGX531_HOSTCTL_SECOND_RECEIPT	0x531cc003
+#define SGX531_HOSTCTL_SW_IRQ		0x80004000
+
+static inline u32 sgx531_hostctl_command_cookie(unsigned int sequence)
+{
+	return sequence == 1 ? SGX531_HOSTCTL_RECEIPT : SGX531_HOSTCTL_SECOND_RECEIPT;
+}
+
+/* Fixed device-virtual layout. */
+#define PVRSGX_HEAP_3D_PARAMS		0x10000000u
+#define PVRSGX_HEAP_TA_DATA		0x20000000u
+#define PVRSGX_HEAP_SYNC		0x2d000000u
+#define PVRSGX_HEAP_PDS_PIXEL		0x2e000000u
+#define PVRSGX_HEAP_KERNEL_CODE		0x30000000u
+#define PVRSGX_HEAP_PDS_VERTEX		0x30400000u
+#define PVRSGX_HEAP_KERNEL_DATA		0x32000000u
+#define PVRSGX_HEAP_USSE_PIXEL		0x37000000u
+#define PVRSGX_HEAP_USSE_PIXEL_SIZE	0x00500000u
+#define PVRSGX_HEAP_USSE_VERTEX		0x3c000000u
+#define PVRSGX_HEAP_USSE_VERTEX_SIZE	0x00200000u
+#define PVRSGX_HEAP_GENERAL		0x3e000000u
+#define PVRSGX_HEAP_TEXTURE		0xf0000000u
+
+/* Each USE code base register covers a 512 KiB window. */
+#define PVRSGX_USSE_WINDOW_LOG2		19
+#define PVRSGX_USSE_PIXEL_BASE_INDEX	0
+#define PVRSGX_USSE_VERTEX_BASE_INDEX	10
+#define PVRSGX_USSE_SPARE_BASE_INDEX	14
+#define PVRSGX_USSE_UKERNEL_BASE_INDEX	15
+
+/* Host control block words. */
+#define HOSTCTL_INIT_STATUS		0
+#define HOSTCTL_POWER_STATUS		1
+#define HOSTCTL_UK_LOCKUPS		3
+#define HOSTCTL_UK_TIMER_CLOCK		6
+#define HOSTCTL_INTERRUPT_FLAGS		8
+#define HOSTCTL_INTERRUPT_CLEAR		9
+#define HOSTCTL_ASSERT_FAIL		14
+
+#define HOSTCTL_FLAGS			15
+
+/* HOSTCTL_FLAGS: the host writes the background object's PDS words. */
+#define HOSTCTL_HOST_BGBLOCK		BIT(0)
+
+/* Feature bits of the microkernel file's header. */
+#define PVRSGX_UKFW_CLEANUP_V2		BIT(0)	/* accepted, unused */
+#define PVRSGX_UKFW_SECURE		BIT(1)
+/* It counts finished jobs in pvrsgx_fw_ta3d_ctl.done_seq, then interrupts. */
+#define PVRSGX_UKFW_DONE_SEQ		BIT(2)
+/*
+ * Runs on list 0 with the jobs, directories from the PD table, the firmware
+ * directory back on list 0 before any completion (single-context cores).
+ */
+#define PVRSGX_UKFW_SINGLE_CONTEXT	BIT(3)
+
+#define HOSTCTL_INIT_COMPLETE		BIT(0)
+#define HOSTCTL_POWMAN_POWEROFF_COMPLETE BIT(3)
+#define HOSTCTL_INTERRUPT_HWR		BIT(0)
+#define HOSTCTL_INTERRUPT_ACTIVE_POWER	BIT(1)
+
+int pvrsgx_fw_init(struct pvrsgx_device *sdev);
+typedef int (*sgx531_hostctl_run)(struct pvrsgx_device *sdev, struct pvrsgx_fw *fw,
+				 struct sgx531_hostctl_owner *owner);
+int pvrsgx_fw_hostctl_stage_test(struct pvrsgx_device *sdev, sgx531_hostctl_run run);
+int pvrsgx_fw_hostctl_receipt(struct device *dev, struct sgx531_hostctl_owner *owner,
+			     const struct pvrsgx_fw *fw,
+			     const struct sgx531_hostctl_observation *obs);
+int pvrsgx_fw_pd_slot_get(struct pvrsgx_device *sdev, u32 pd);
+void pvrsgx_fw_pd_slot_put(struct pvrsgx_device *sdev, int slot);
+void pvrsgx_fw_fini(struct pvrsgx_device *sdev);
+int pvrsgx_fw_start(struct pvrsgx_device *sdev);
+void pvrsgx_fw_stop(struct pvrsgx_device *sdev);
+void pvrsgx_fw_halt(struct pvrsgx_device *sdev);
+u32 pvrsgx_fw_hostctl(struct pvrsgx_device *sdev, unsigned int word);
+void pvrsgx_fw_hostctl_set(struct pvrsgx_device *sdev, unsigned int word, u32 v);
+void pvrsgx_fw_dump(struct seq_buf *sb, struct pvrsgx_device *sdev, unsigned int b,
+		    const char *name);
+
+#endif /* PVRSGX_FW_H */

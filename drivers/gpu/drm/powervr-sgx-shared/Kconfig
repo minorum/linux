@@ -1,0 +1,531 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright © 2026 Joseph Telaak
+
+config DRM_POWERVR_SGX_SHARED
+	tristate "PowerVR SGX5xx (SGX545: Intel CE5300, Cedarview, Clover Trail)"
+	depends on DRM && MMU && PAGE_SIZE_4KB && (X86 || ARM || COMPILE_TEST)
+	depends on PCI || (OF && PM)
+	depends on !DRM_POWERVR_SGX
+	select DRM_EXEC
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_GPUVM
+	select DRM_SCHED
+	select CRC32
+	select FW_LOADER
+	select WANT_DEV_COREDUMP
+	# The tests are built into the driver's objects: their helpers follow it.
+	select DRM_KUNIT_TEST_HELPERS if DRM_POWERVR_SGX_SHARED_KUNIT_TEST != n
+	help
+	  Render-only DRM driver for PowerVR SGX5xx GPUs. It supports the
+	  SGX545 of the Intel Atom CE5300 media processors, where the GPU is
+	  its own PCI function (8086:089b), of Cedarview (GMA3600/3650,
+	  with DRM_POWERVR_SGX_SHARED_GMA500), and of Clover Trail (Atom Z2760,
+	  8086:08cf), where the GPU shares the display engine's BAR with no
+	  display driver of its own. The GPU runs a microkernel loaded with
+	  request_firmware().
+
+	  On MT8377, disable the local PowerVR SGX hardware identification
+	  driver to select this driver. Its SGX531 probe identifies the GPU
+	  and leaves it unbound.
+
+	  On Clover Trail the driver keeps the graphics island powered for as
+	  long as it is bound and refuses system sleep: ACPI does not power the
+	  island, the P-Unit's APM block does, and that hand-over does not
+	  exist yet. Remove the module before suspending.
+
+	  Not compatible with the out-of-tree PowerVR services driver
+	  (SGX545_CE): bind one or the other.
+
+	  If M is selected the module will be called powervr_sgx.
+
+config DRM_POWERVR_SGX_SHARED_GMA500
+	bool "Cedarview SGX545, behind gma500"
+	depends on DRM_POWERVR_SGX_SHARED && DRM_GMA500
+	select AUXILIARY_BUS
+	help
+	  Bind to the SGX545 of the Atom D2000/N2000 (Cedarview) GPU. There
+	  the SGX shares a PCI function with the display, which gma500
+	  drives; gma500 publishes the SGX as an auxiliary device, hands it
+	  the register mapping and forwards its interrupt.
+
+	  Say Y if this kernel runs on a Cedarview machine.
+
+config DRM_POWERVR_SGX_SHARED_OF
+	bool "SGX on device tree SoCs (TI OMAP3630 and MediaTek MT8377)" if PCI
+	depends on DRM_POWERVR_SGX_SHARED && OF && PM
+	default y if !PCI
+	help
+	  Probe an SGX described by device tree. The MediaTek MT8377's SGX531
+	  is identified only. The OMAP3630's SGX530 gets clocks and power
+	  from its ti-sysc module. Its clients aren't isolated from the
+	  firmware or from each other, so
+	  the driver runs it only with powervr_sgx.allow_unisolated=1, for
+	  bring-up. Dma-buf import isn't supported on ARM yet.
+
+	  Say N unless this kernel is for such an SoC.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_IDLE_ROOT_TEST
+	bool "MT8377 SGX531 idle root publication test"
+	depends on DRM_POWERVR_SGX_SHARED=y && DRM_POWERVR_SGX_SHARED_OF
+	depends on ARCH_MEDIATEK && !PCI && !OF_DYNAMIC && !DEBUG_TEST_DRIVER_REMOVE
+	depends on !KEXEC_CORE
+	help
+	  In a RAM test kernel, publish and detach an empty directory with the
+	  SGX531 functional blocks held in reset. No event or task is kicked.
+	  If readback fails after reset begins, the test retains its backing
+	  and power until the end of that boot. Do not reboot in that state.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_MFG_CLOCK_TEST
+	bool "Test rootless MT8377 SGX531 clock-control restore"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_IDLE_ROOT_TEST
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_KICK2_TEST
+	depends on COMMON_CLK_MT8377_MMSYS=y
+	help
+	  Replace the idle root probe with a deferred, one-shot RAM test
+	  of SGX531 clock-control programming and zero restore. Do not
+	  install a root or kick any work. Retain the binding and power
+	  if the clock and MFG baseline cannot be verified.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_KICK2_TEST
+	bool "MT8377 SGX531 register-only KICK2 startup test"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_IDLE_ROOT_TEST
+	help
+	  Add one translated KICK2 task to the idle-root checkpoint. The two
+	  mapped pages are read-only and the task writes only a disabled timer
+	  value before ending. A timeout or cleanup mismatch retains backing.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_CCB_PREP
+	bool "Prepare the SGX531 Host Control package without launching it"
+	depends on DRM_POWERVR_SGX_SHARED=y && DRM_POWERVR_SGX_SHARED_OF
+	depends on ARCH_MEDIATEK && !DRM_POWERVR_SGX_SHARED_SGX531_IDLE_ROOT_TEST
+	help
+	  Load the authored SGX531 Host Control V1 fixture into coherent
+	  staging memory and build its private GPU page tables. Leave
+	  the tables unpublished and do not launch firmware.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_CCB_RUN
+	bool "Run the finite SGX531 Host Control checkpoint"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_CCB_PREP
+	depends on !PCI && !OF_DYNAMIC && !DEBUG_TEST_DRIVER_REMOVE && !KEXEC_CORE
+	select CRYPTO_LIB_SHA256
+	help
+	  Enable one diagnostic bootstrap and one PROCESS_QUEUES command
+	  using the exact authored fixture. An uncertain stop keeps the
+	  DMA backing, runtime-power reference and clocks owned. This is a
+	  RAM test option without DRM registration.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_CCB_REPEAT
+	bool "Run two SGX531 PROCESS_QUEUES commands on one root"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_CCB_RUN
+	help
+	  Select a separate authored V1 fixture with two zero-data,
+	  zero-cache-control records. Require a fenced cookie and fresh
+	  acknowledged IRQ for each record before detaching the root. Launch
+	  requires the existing guarded userspace release.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_FIRST_PIXELS_PREP
+	bool "Stage the SGX531 first-pixels rectangle after the CCB checkpoint"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_CCB_RUN
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_LOCK_PROBE
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_CCB_REPEAT
+	help
+	  After the finite CCB checkpoint retires, stage the authored 16x16
+	  transfer and its separate private mappings. The raster root stays
+	  unpublished, and no raster command is launched.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_LOCK_PROBE
+	bool "Test two no-raster SGX531 kernel tasks contending for a USE lock"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_CCB_RUN
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_CCB_REPEAT
+	help
+	  Replace the finite command checkpoint payload with the exact authored
+	  two-entrant probe. The holder polls a host gate for a bounded number
+	  of iterations. An ambiguous result retains the DMA and power owner.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_FIRST_PIXELS_RUN
+	bool "Attempt the SGX531 GPU-issued first-pixels transfer once"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_FIRST_PIXELS_PREP
+	help
+	  Use the fixed 16x16 transfer and experimental KICK2 dispatcher.
+	  Arm explicitly with powervr_sgx.sgx531_raster_arm=1 at boot.
+	  After publication, retain power and backing on every outcome.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_MADD_STARTUP
+	bool "Test the stock SGX531 MADD startup value"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_FIRST_PIXELS_RUN
+	help
+	  Add the stock 0xffff startup write to register 0x0804 immediately
+	  before pixel startup. The meaning of the low bits is unverified.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_SAME_TASK
+	bool "Test SGX531 raster maintenance in the launching GPU task"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_MADD_STARTUP
+	help
+	  Use an alternate immutable transfer image with bounded same-task MADD
+	  and USE-cache operations. Every published result retains ownership.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_USE_STATUS
+	bool "Report SGX531 USE-cache status and bounded late completion"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_SAME_TASK
+	help
+	  Retain the first 128 fast reads, then allow 4096 additional reads
+	  before reporting a timeout. Publish the final raw status and outcome.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_USE_ACK_OBSERVE
+	bool "Continue after observing SGX531 USE-cache ACK status"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_USE_STATUS
+	help
+	  Record the immediate post-ACK status without requiring the bit to
+	  clear on that sample. The remaining pixel and fence checks still apply.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_GPU_SYS
+	bool "Perform SGX531 SYS-cache handshake in the launching GPU task"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_USE_ACK_OBSERVE
+	help
+	  Move the cache request, bounded wait and ACK from the host to the
+	  launching GPU task. Keep the same host register record preload.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_GPU_LOADER
+	bool "Load the SGX531 transfer record in the launching GPU task"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_GPU_SYS
+	help
+	  Move the fixed transfer record and preceding zero stores into the
+	  launching task. Observe MADD ACK status without gating continuation
+	  on its immediate clear. All published outcomes retain ownership.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	bool "Observe an experimental SGX531 pixel EOT entry store"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_GPU_LOADER
+	help
+	  Use a relocated EOT task with a guarded store into owned memory.
+	  Retain the original EOT output and all post-publication ownership.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_CLOCK_ON
+	bool "Force the SGX531 ISP clock on during the raster diagnostic"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	help
+	  Compare the same one-shot raster launch with only the ISP clock
+	  forced on. Restore its automatic gating mode at report and
+	  retain DMA ownership as in the default raster diagnostic.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_FETCH_FAULT
+	bool "Leave the SGX531 raster stream unmapped for a fetch control"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_CLOCK_ON
+	help
+	  Omit the ISP stream leaf while keeping the launch record and
+	  other translations unchanged. An address-matched BIF fault is
+	  evidence of an attempted fetch. Retain backing after publication.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP2_CLOCK_ON
+	bool "Force the SGX531 ISP2 clock on during the raster diagnostic"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_CLOCK_ON
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_FETCH_FAULT
+	help
+	  Compare ISP2 forced on against its automatic gate mode. Leave
+	  ISP in its original mode and restore the gate control after
+	  recording the result.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_CPU_START
+	bool "Issue the SGX531 ISP start on the CPU after the GPU loader"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_CLOCK_ON
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_FETCH_FAULT
+	help
+	  Wait for the authored GPU loader handoff, then issue the ISP
+	  start and cache maintenance on the CPU. Keep the usual
+	  guarded pixel check and retain every published allocation.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_MNE_BYPASS
+	bool "Test the MT6577 revision-110 MNE bypass fields"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_CLOCK_ON
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_FETCH_FAULT
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_CPU_START
+	help
+	  Compare the raster launch using the bypass fields from the
+	  public MT6577 SGX531 revision-110 GDC startup. Read back both
+	  fields before launch. All published outcomes retain ownership.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_TPC_FLUSH
+	bool "Flush the SGX531 tile parameter cache before raster launch"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	help
+	  Request a tile parameter cache flush before the raster start and
+	  require a fresh completion and acknowledgement. Keep backing
+	  and power if the published test cannot finish.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_NORMAL_KICK
+	bool "Launch the SGX531 raster diagnostic through the normal doorbell"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_EOT_ENTRY
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_CPU_START
+	help
+	  Publish an owned kicker counter and use the normal event kick.
+	  Select an immutable transfer fixture that matches the observed
+	  normal-kick event inputs. Preserve the raster body and ownership.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_REGION_READBACK
+	bool "Sample the SGX531 region register before raster launch"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_NORMAL_KICK
+	help
+	  Let the GPU task read its programmed region register before
+	  system-cache maintenance. Record the raw value and guarded
+	  receipts around the read. Keep the original launch sequence.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_GPU_STOCK_FIELD
+	bool "Apply the stock SGX531 transfer field in the GPU loader"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_REGION_READBACK
+	help
+	  Dispatch with the common 0x0a74 value and move the transfer field
+	  update to the GPU task immediately before the rectangle loader.
+	  Use the authored fixture generated with the packer's --stock-field
+	  option. The existing explicit arm and retention rules apply.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_RASTER_STOCK_FLOW
+	bool "Test the SGX531 stock-style bootstrap and rectangle command"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_GPU_STOCK_FIELD
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_RASTER_ISP_FETCH_FAULT
+	help
+	  Test the documented startup order with the owned mappings, followed
+	  by a one-row GPU bootstrap and a normal-doorbell rectangle command.
+	  The stock-flow fixture is experimental and keeps the existing
+	  explicit arm and post-publication retention rules.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_SLOT15_PROBE
+	bool "Test SGX531 KICK2 kernel slot 15 entry offsets"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_STOCK_FLOW
+	help
+	  Use the pinned marker fixture to check entry zero and the stock-flow
+	  bootstrap's exact DOUTU word on the same root. The boot arm still
+	  applies. Only issue KICK2 and retain the published DMA arena.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_TRIGGER_PROBE
+	bool "Sample SGX531 raster trigger status in the launching task"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_STOCK_FLOW
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_SLOT15_PROBE
+	help
+	  Use the authored trigger probe fixture to read EVENT_STATUS2 before
+	  and immediately after the existing raster start sequence. The boot
+	  arm and published DMA retention rules still apply.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_STREAM_CACHE_CONSISTENT
+	bool "Test cache-consistent mapping of the SGX531 transfer stream"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_TRIGGER_PROBE
+	help
+	  Set the SGX MMU cache-consistent attribute on the read-only page
+	  containing the ISP stream and the transfer command. Apply the same
+	  read-only and cache-consistent attributes to the mode-3 solid
+	  fill Special Objects page allocated from that ring.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_CLOCKS_BEFORE_RESET
+	bool "Apply SGX531 transfer clock settings before functional reset"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_STOCK_FLOW
+	help
+	  Move the existing internal SGX clock-gating setup ahead of the
+	  transfer root reset sequence. Compare readbacks before and after
+	  releasing reset.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_MNE_DURING_RESET
+	bool "Apply the SGX531 MNE policy during transfer reset"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_CLOCKS_BEFORE_RESET
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_RASTER_MNE_BYPASS
+	help
+	  Write the MT6577 MNE control value with full local reset
+	  asserted and check its readback after reset release.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_EMPTY_RESET_ROOT
+	bool "Select an empty SGX531 directory during transfer reset"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_MNE_DURING_RESET
+	help
+	  Select a dedicated zeroed directory while the entire GPU is held
+	  in reset. Release BIF, invalidate its directory cache and check
+	  for faults before publishing the transfer directory. An unexpected
+	  fault keeps the functional blocks held and both directories owned.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_ISOLATED_REGION
+	bool "Observe SGX531 access to an isolated transfer-region address"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_EMPTY_RESET_ROOT
+	help
+	  Point the ISP region base at an unmapped page in the private
+	  transfer address space. Keep the command and all other mappings
+	  intact and capture BIF status and address around the one-shot
+	  launch. The probe retains all backing and never replays a fault.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FIRMWARE
+	bool "Start the Modecom PLUS SGX531 firmware at probe"
+	depends on DRM_POWERVR_SGX_SHARED=y && DRM_POWERVR_SGX_SHARED_OF
+	depends on ARCH_MEDIATEK && !DRM_POWERVR_SGX_SHARED_SGX531_IDLE_ROOT_TEST
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_CCB_REPEAT
+	depends on !PCI && !OF_DYNAMIC && !DEBUG_TEST_DRIVER_REMOVE && !KEXEC_CORE
+	select CRYPTO_LIB_SHA256
+	select DRM_GEM_DMA_HELPER
+	help
+	  Load the nine locally imported firmware objects, bootstrap the
+	  stock microkernel, and request its fenced compatibility response.
+	  Keep the private directory, DMA and power owned after publication.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_TA_ENQUEUE
+	bool "Check stock PLUS TA enqueue with the scene ready bit clear"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FIRMWARE
+	help
+	  Post a private selector-420 command after compatibility and check
+	  the render-context outstanding count. Keep the scene ready bit
+	  clear so firmware defers TA launch. Retain the queue and backing.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_STAGE
+	bool "Stage the indexed scene backing for the stock TA enqueue control"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_TA_ENQUEUE
+	help
+	  Map the pinned indexed-scene draft before publishing the root.
+	  Enqueue its render context with the scene ready word held clear.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_DEPENDENCY
+	bool "Check stock TA deferral with a ready scene and unmet dependency"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_STAGE
+	help
+	  Set scene ready with an immutable mismatched dependency. Check for
+	  enqueue without an observed TA trigger. Keep the queue and arena.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_RUN
+	bool "Run the guarded stock PLUS indexed scene"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_STAGE
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_DEPENDENCY
+	help
+	  Submit the pinned scene after the explicit diagnostic trigger.
+	  Check the firmware completion words and 16x16 ABGR destination.
+	  Retain the arena on both success and failure.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_REGION_ALIAS
+	bool "Probe the stock indexed scene with an ISP region alias"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_RUN
+	help
+	  Select a second GPU address for the same region backing in the
+	  render record while keeping the TA writer at its original address.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL
+	bool "Submit a 16x16 fill to the stock PLUS firmware"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FIRMWARE
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_PLUS_TA_ENQUEUE
+	help
+	  After the stock compatibility response, submit one transfer to
+	  an isolated guarded target. Export its pixels only on completion.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_EOT_MARKER
+	bool "Calibrate a guarded end-of-tile marker on the stock fill"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL
+	help
+	  Observe a fenced shader store before the first fill's pixel emits.
+	  Require guarded fragment and EOT markers and the ordinary checked
+	  fill result.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL
+	bool "Enable the first SGX531 userspace fill batch"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FIRMWARE
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_PLUS_TA_ENQUEUE
+	help
+	  Allow a render client to submit the two fixed guarded fills into
+	  its GEM buffer, returning completion through a DRM sync object.
+	  Each of the two target slots is used once until reuse is qualified.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_LIVE_LEAF
+	bool "Test a first-use SGX531 GEM leaf with stock firmware running"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL
+	help
+	  Publish the second fill target only after the first fill completes.
+	  Both DMA pages remain owned. This tests a previously unused VA;
+	  it does not invalidate or replace an existing mapping.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_REMAP
+	bool "Test stock firmware cache maintenance after replacing a fill leaf"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL
+	help
+	  After two verified fills, replace the first target leaf, request
+	  the stock queue's BIF flush, and repeat the first fill. Both old
+	  and new DMA allocations remain owned throughout the test.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_IDLE
+	bool "Test stock firmware idle and resume between fills"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_REMAP
+	help
+	  Request firmware idle and resume before the replacement fill.
+	  Keep the power domain, clocks and all DMA allocations owned.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_OFF_ACK
+	bool "Test the stock firmware off acknowledgement"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_IDLE
+	help
+	  After confirming a fill following firmware resume, request the stock
+	  firmware off state and observe the acknowledgement and clock state.
+	  Leave the platform power and DMA ownership unchanged.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_DETACH
+	bool "Test stock firmware deinit with retained DMA"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_OFF_ACK
+	help
+	  Hold the GPU in local reset and detach its root after the
+	  firmware off acknowledgement. Keep MM2 and all published DMA
+	  allocations owned until platform teardown is qualified.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_MFG_RESTORE
+	bool "Observe SGX531 MFG status after retained local clock restore"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_DETACH
+	depends on COMMON_CLK_MT8377_MMSYS=y
+	help
+	  After the verified local reset and root detach, restore the two
+	  internal SGX clock controls to zero and sample MFG status. Keep all
+	  published DMA, platform clocks and MM2 owned on every outcome.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_PM_CYCLE
+	bool "Test SGX531 platform power cycling with all DMA retained"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_MFG_RESTORE
+	depends on PM && PM_GENERIC_DOMAINS && DEBUG_FS
+	help
+	  Arm one clock and power-domain release and reacquisition after
+	  a verified stock render, local detach and asserted MFG idle.
+	  This rebuilds no firmware state and retains all published DMA.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_PM_REPLAY
+	bool "Run a fresh SGX531 guarded fill after platform reacquisition"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_PM_CYCLE
+	help
+	  After the explicit power cycle, bootstrap from a new root and run
+	  the guarded fill, off and local-detach sequence again. Keep both
+	  sets of published backing and leave platform power held.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_MFG_PHASES
+	bool "Sample MT8377 MFG status during the SGX531 off diagnostic"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_PLUS_OFF_ACK
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_PLUS_DETACH
+	depends on COMMON_CLK_MT8377_MMSYS=y
+	help
+	  Read the clock provider's MFG idle status during root setup,
+	  firmware startup and the off acknowledgement sequence. Keep DMA,
+	  clocks and MM2 owned.
+
+config DRM_POWERVR_SGX_SHARED_SGX531_SPECIAL_FETCH
+	bool "Observe SGX531 mode-3 Special Objects fetch"
+	depends on DRM_POWERVR_SGX_SHARED_SGX531_EMPTY_RESET_ROOT
+	depends on !DRM_POWERVR_SGX_SHARED_SGX531_ISOLATED_REGION
+	help
+	  Omit only the Special Objects PTE from the client directory for
+	  the mode-3 fill and record the first observed BIF fault. Keep
+	  both directories and all backing pinned after submission.
+
+config DRM_POWERVR_SGX_SHARED_KUNIT_TEST
+	tristate "KUnit tests for the PowerVR SGX5xx driver" if !KUNIT_ALL_TESTS
+	depends on DRM_POWERVR_SGX_SHARED && KUNIT
+	# Built into the driver: KUnit must be at least what the driver is.
+	depends on KUNIT=y || DRM_POWERVR_SGX_SHARED=m
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests of the driver's firmware file checks (a well-formed
+	  image is accepted, and every malformed header, table and checksum
+	  is refused), of kernel-object teardown at unbind, of the core
+	  table, of a job's cache ranges and of a render target's tiling
+	  numbers, and a record of the SGX545's register writes and
+	  firmware structures that a change must leave as it is. The tests
+	  need no GPU.
+
+	  For developers; if unsure, say N.

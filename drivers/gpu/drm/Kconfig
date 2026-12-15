@@ -374,3 +374,41 @@ endif
 # Separate option because drm_panel_orientation_quirks.c is shared with fbdev
 config DRM_PANEL_ORIENTATION_QUIRKS
 	tristate
+
+config DRM_POWERVR_SGX
+	bool "PowerVR SGX hardware identification"
+	depends on DRM && ARCH_MEDIATEK && COMMON_CLK && PM_GENERIC_DOMAINS
+	help
+	  Enable the platform resource and core identification probe for the
+	  PowerVR SGX GPU found in MediaTek MT8377.
+
+config DRM_POWERVR_SGX_IRQ_TEST
+	bool "Test PowerVR SGX timer interrupt during probe"
+	depends on DRM_POWERVR_SGX
+	help
+	  For hardware bring-up, test the SGX host interrupt with a timer
+	  event while the bus interface and shader engine are held in reset.
+
+config DRM_POWERVR_SGX_MMU_TEST
+	bool "Test PowerVR SGX directory programming during probe"
+	depends on DRM_POWERVR_SGX
+	help
+	  For hardware bring-up, install and remove an empty DMA-backed GPU
+	  page directory with no jobs running.
+
+config DRM_POWERVR_SGX_EXEC_TEST
+	bool "Test a translated PowerVR SGX kernel task"
+	depends on DRM_POWERVR_SGX_MMU_TEST
+	help
+	  Allow a fixed kernel-owned PDS and USSE program to run through
+	  the GPU MMU when the exec_test parameter is enabled.
+
+config DRM_POWERVR_SGX_TIMER_RATE_TEST
+	bool "Measure the free-running PowerVR SGX timer during probe"
+	depends on DRM_POWERVR_SGX
+	depends on !DRM_POWERVR_SGX_IRQ_TEST && !DRM_POWERVR_SGX_MMU_TEST
+	help
+	  Sample the timer while the GPU is powered and clocked. This test
+	  does not arm an event timer or write GPU registers.
+
+source "drivers/gpu/drm/powervr-sgx-shared/Kconfig"
