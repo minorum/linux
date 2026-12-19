@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/clk.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -15,24 +16,29 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fbdev_dma.h>
+#include <drm/drm_format_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_module.h>
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_of.h>
+#include <drm/drm_print.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
 #define DPI_EN			0x00
 #define DPI_CNTL		0x04
+#define  DPI_CNTL_RGB888	BIT(4)
 #define DPI_INT_ENABLE		0x08
 #define DPI_INT_STATUS		0x0c
 #define DPI_SIZE		0x10
@@ -162,6 +168,200 @@ static enum drm_mode_status mt8377_dpi_mode_valid(struct drm_simple_display_pipe
 	return MODE_OK;
 }
 
+/*
+ * DPI fetches RGB565 or packed BGR bytes. A four-byte source needs its
+ * own packed RGB888 scanout, kept alive until the following flip.
+ */
+struct mt8377_plane_state {
+	struct drm_shadow_plane_state shadow;
+	struct drm_gem_dma_object *front;
+	struct drm_gem_dma_object *spare;
+	unsigned int pitch;
+};
+
+#define to_mt8377_plane_state(s) container_of(s, struct mt8377_plane_state, shadow.base)
+
+static u32 mt8377_dpi_format(const struct drm_framebuffer *fb)
+{
+	/* Four-byte formats use a packed RGB888 shadow. */
+	return fb->format->format == DRM_FORMAT_RGB565 ? 0 : DPI_CNTL_RGB888;
+}
+
+static void mt8377_dpi_cleanup_fb(struct drm_simple_display_pipe *pipe,
+				  struct drm_plane_state *plane)
+{
+	struct mt8377_plane_state *state = to_mt8377_plane_state(plane);
+
+	if (state->front) {
+		drm_gem_object_put(&state->front->base);
+		state->front = NULL;
+	}
+	if (state->spare) {
+		drm_gem_object_put(&state->spare->base);
+		state->spare = NULL;
+	}
+}
+
+static void mt8377_dpi_destroy_plane_state(struct drm_simple_display_pipe *pipe,
+					   struct drm_plane_state *plane)
+{
+	struct mt8377_plane_state *state = to_mt8377_plane_state(plane);
+
+	mt8377_dpi_cleanup_fb(pipe, plane);
+	__drm_gem_destroy_shadow_plane_state(&state->shadow);
+	kfree(state);
+}
+
+static void mt8377_dpi_reset_plane(struct drm_simple_display_pipe *pipe)
+{
+	struct mt8377_plane_state *state;
+
+	if (pipe->plane.state) {
+		mt8377_dpi_destroy_plane_state(pipe, pipe->plane.state);
+		pipe->plane.state = NULL;
+	}
+	state = kzalloc_obj(*state);
+	__drm_gem_reset_shadow_plane(&pipe->plane, state ? &state->shadow : NULL);
+}
+
+static struct drm_plane_state *
+mt8377_dpi_duplicate_plane_state(struct drm_simple_display_pipe *pipe)
+{
+	struct mt8377_plane_state *state;
+
+	if (!pipe->plane.state)
+		return NULL;
+	state = kzalloc_obj(*state);
+	if (!state)
+		return NULL;
+	__drm_gem_duplicate_shadow_plane_state(&pipe->plane, &state->shadow);
+	return &state->shadow.base;
+}
+
+static int mt8377_dpi_prepare_fb(struct drm_simple_display_pipe *pipe,
+				 struct drm_plane_state *plane)
+{
+	struct mt8377_plane_state *state = to_mt8377_plane_state(plane);
+	struct mt8377_plane_state *old = to_mt8377_plane_state(pipe->plane.state);
+	struct drm_gem_dma_object *front;
+	size_t size;
+	int ret;
+
+	ret = drm_gem_plane_helper_prepare_fb(&pipe->plane, plane);
+	if (ret || !plane->fb || !plane->visible || plane->fb->format->cpp[0] != 4)
+		return ret;
+
+	state->pitch = ALIGN(plane->crtc_w * 3, 8);
+	size = size_mul(state->pitch, plane->crtc_h);
+	if (!size || state->pitch > U16_MAX || size > SIZE_MAX - (PAGE_SIZE - 1))
+		return -EINVAL;
+	if (!drm_format_conv_state_reserve(&state->shadow.fmtcnv_state,
+					   plane->crtc_w * 4, GFP_KERNEL))
+		return -ENOMEM;
+
+	/*
+	 * Keep the old front untouched. The atomic helpers wait for the
+	 * previous flip before the commit tail writes the old spare.
+	 */
+	front = old->spare;
+	if (front && front->base.size >= size) {
+		drm_gem_object_get(&front->base);
+	} else {
+		front = drm_gem_dma_create(pipe->plane.dev, size);
+		if (IS_ERR(front))
+			return PTR_ERR(front);
+	}
+	state->front = front;
+	state->spare = old->front;
+	if (state->spare)
+		drm_gem_object_get(&state->spare->base);
+	return 0;
+}
+
+static void mt8377_dpi_end_fb_access(struct drm_simple_display_pipe *pipe,
+				     struct drm_plane_state *plane)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(plane);
+	struct drm_gem_object *obj;
+
+	if (iosys_map_is_null(shadow->map))
+		return;
+	obj = drm_gem_fb_get_obj(plane->fb, 0);
+	if (drm_gem_is_imported(obj))
+		dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, shadow->map);
+	else
+		drm_gem_simple_kms_end_shadow_fb_access(pipe, plane);
+	iosys_map_clear(shadow->map);
+}
+
+static int mt8377_dpi_begin_fb_access(struct drm_simple_display_pipe *pipe,
+				      struct drm_plane_state *plane)
+{
+	struct mt8377_plane_state *state = to_mt8377_plane_state(plane);
+	struct drm_shadow_plane_state *shadow = &state->shadow;
+	struct drm_gem_object *obj;
+	int ret;
+
+	if (!state->front)
+		return 0;
+	obj = drm_gem_fb_get_obj(plane->fb, 0);
+	/* Direct scanout must still accept imports without a CPU mapping. */
+	if (drm_gem_is_imported(obj)) {
+		ret = dma_buf_vmap_unlocked(obj->import_attach->dmabuf, shadow->map);
+		if (ret)
+			return ret;
+		if (!iosys_map_is_null(shadow->map)) {
+			shadow->data[0] = shadow->map[0];
+			iosys_map_incr(shadow->data, plane->fb->offsets[0]);
+		}
+	} else {
+		ret = drm_gem_simple_kms_begin_shadow_fb_access(pipe, plane);
+		if (ret)
+			return ret;
+	}
+	if (iosys_map_is_null(shadow->map) || shadow->map[0].is_iomem) {
+		mt8377_dpi_end_fb_access(pipe, plane);
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
+static int mt8377_dpi_scanout(struct drm_plane_state *plane,
+			      dma_addr_t *addr, u32 *pitch)
+{
+	struct mt8377_plane_state *state = to_mt8377_plane_state(plane);
+	struct drm_shadow_plane_state *shadow = &state->shadow;
+	struct drm_framebuffer *fb = plane->fb;
+	struct iosys_map dst;
+	struct drm_rect clip;
+	int ret;
+
+	if (!state->front) {
+		*addr = drm_fb_dma_get_gem_addr(fb, plane, 0);
+		*pitch = fb->pitches[0];
+		return 0;
+	}
+
+	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
+	if (ret)
+		return ret;
+	iosys_map_set_vaddr(&dst, state->front->vaddr);
+	drm_rect_fp_to_int(&clip, &plane->src);
+	/* For XBGR/ABGR input swap R and B as well as dropping X/A. */
+	if (fb->format->format == DRM_FORMAT_XBGR8888 ||
+	    fb->format->format == DRM_FORMAT_ABGR8888)
+		drm_fb_xrgb8888_to_bgr888(&dst, &state->pitch, shadow->data,
+					  fb, &clip, &shadow->fmtcnv_state);
+	else
+		drm_fb_xrgb8888_to_rgb888(&dst, &state->pitch, shadow->data,
+					  fb, &clip, &shadow->fmtcnv_state);
+	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+	dma_wmb();
+	*addr = state->front->dma_addr;
+	*pitch = state->pitch;
+	return 0;
+}
+
 static int mt8377_dpi_check(struct drm_simple_display_pipe *pipe,
 			    struct drm_plane_state *plane,
 			    struct drm_crtc_state *crtc)
@@ -184,6 +384,8 @@ static int mt8377_dpi_check(struct drm_simple_display_pipe *pipe,
 		state->bus_flags = dpi->bridge->timings->input_bus_flags;
 	if (!plane->fb)
 		return 0;
+	if (plane->fb->format->cpp[0] == 4)
+		return ALIGN(plane->crtc_w * 3, 8) <= U16_MAX ? 0 : -EINVAL;
 	if (plane->fb->pitches[0] > U16_MAX || plane->fb->pitches[0] % 8 ||
 	    drm_fb_dma_get_gem_addr(plane->fb, plane, 0) % 8)
 		return -EINVAL;
@@ -202,29 +404,10 @@ static void mt8377_dpi_complete_event(struct drm_crtc *crtc)
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
-static void mt8377_dpi_update(struct drm_simple_display_pipe *pipe,
-			      struct drm_plane_state *old_state)
+static void mt8377_dpi_arm_event(struct drm_crtc *crtc)
 {
-	struct mt8377_dpi *dpi = to_mt8377_dpi(pipe);
-	struct drm_plane_state *plane = pipe->plane.state;
-	struct drm_crtc *crtc = &pipe->crtc;
 	unsigned long flags;
-	u32 control;
 
-	if (!dpi->enabled) {
-		if (!crtc->state->active || !drm_atomic_crtc_needs_modeset(crtc->state))
-			mt8377_dpi_complete_event(crtc);
-		return;
-	}
-	if (!plane->fb)
-		return;
-
-	writel(drm_fb_dma_get_gem_addr(plane->fb, plane, 0), dpi->regs + DPI_FB_ADDR);
-	writel(plane->fb->pitches[0], dpi->regs + DPI_FB_PITCH);
-	control = readl(dpi->regs + DPI_CNTL) & ~GENMASK(5, 4);
-	if (plane->fb->format->format == DRM_FORMAT_RGB888)
-		control |= BIT(4);
-	writel(control, dpi->regs + DPI_CNTL);
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (crtc->state->event) {
 		if (drm_crtc_vblank_get(crtc) == 0)
@@ -242,10 +425,15 @@ static void mt8377_dpi_enable(struct drm_simple_display_pipe *pipe,
 {
 	struct mt8377_dpi *dpi = to_mt8377_dpi(pipe);
 	const struct drm_display_mode *m = &crtc->adjusted_mode;
+	dma_addr_t addr;
+	u32 pitch;
 	unsigned long pll_rate;
 	u32 hsync, vsync, clock, bus_flags = to_mt8377_crtc_state(crtc)->bus_flags;
 	int div, ret;
 
+	ret = mt8377_dpi_scanout(plane, &addr, &pitch);
+	if (ret)
+		goto fail;
 	div = mt8377_dpi_clock(dpi, m->clock * 1000UL, &pll_rate);
 	if (div < 0) {
 		ret = div;
@@ -287,7 +475,7 @@ static void mt8377_dpi_enable(struct drm_simple_display_pipe *pipe,
 	writel(0, dpi->regs + DPI_INT_ENABLE);
 	writel(0, dpi->regs + DPI_INT_STATUS);
 	writel(BIT(12) | BIT(13) | BIT(14) |
-	       (plane->fb->format->format == DRM_FORMAT_RGB888 ? BIT(4) : 0),
+	       mt8377_dpi_format(plane->fb),
 	       dpi->regs + DPI_CNTL);
 	writel((u32)m->hdisplay | ((u32)m->vdisplay << 16), dpi->regs + DPI_SIZE);
 	writel(clock, dpi->regs + DPI_CLK_CNTL);
@@ -299,13 +487,16 @@ static void mt8377_dpi_enable(struct drm_simple_display_pipe *pipe,
 	writel(0, dpi->regs + DPI_CURSOR_CNTL);
 	writel(0, dpi->regs + DPI_TMODE);
 	writel(0x41, dpi->regs + DPI_GMC_CNTL);
-	writel(drm_fb_dma_get_gem_addr(plane->fb, plane, 0), dpi->regs + DPI_FB_ADDR);
-	writel(plane->fb->pitches[0], dpi->regs + DPI_FB_PITCH);
+	writel(addr, dpi->regs + DPI_FB_ADDR);
+	writel(pitch, dpi->regs + DPI_FB_PITCH);
 	dpi->enabled = true;
 	enable_irq(dpi->irq);
 	writel(1, dpi->regs + DPI_EN);
+	dev_dbg(dpi->drm.dev, "DPI enabled %p4cc control %#x pitch %u\n",
+		&plane->fb->format->format, readl(dpi->regs + DPI_CNTL),
+		readl(dpi->regs + DPI_FB_PITCH));
 	drm_crtc_vblank_on(&pipe->crtc);
-	mt8377_dpi_update(pipe, NULL);
+	mt8377_dpi_arm_event(&pipe->crtc);
 	return;
 
 disable_engine:
@@ -335,6 +526,37 @@ static void mt8377_dpi_disable(struct drm_simple_display_pipe *pipe)
 complete:
 	if (!pipe->crtc.state->active)
 		mt8377_dpi_complete_event(&pipe->crtc);
+}
+
+static void mt8377_dpi_update(struct drm_simple_display_pipe *pipe,
+			      struct drm_plane_state *old_state)
+{
+	struct mt8377_dpi *dpi = to_mt8377_dpi(pipe);
+	struct drm_plane_state *plane = pipe->plane.state;
+	struct drm_crtc *crtc = &pipe->crtc;
+	dma_addr_t addr;
+	u32 pitch;
+	int ret;
+
+	if (!dpi->enabled) {
+		if (!crtc->state->active || !drm_atomic_crtc_needs_modeset(crtc->state))
+			mt8377_dpi_complete_event(crtc);
+		return;
+	}
+	if (!plane->fb)
+		return;
+
+	ret = mt8377_dpi_scanout(plane, &addr, &pitch);
+	if (ret) {
+		/* Do not leave DPI fetching from a retiring framebuffer. */
+		drm_err(&dpi->drm, "Cannot access scanout source: %d\n", ret);
+		mt8377_dpi_disable(pipe);
+		mt8377_dpi_complete_event(crtc);
+		return;
+	}
+	writel(addr, dpi->regs + DPI_FB_ADDR);
+	writel(pitch, dpi->regs + DPI_FB_PITCH);
+	mt8377_dpi_arm_event(crtc);
 }
 
 static int mt8377_dpi_enable_vblank(struct drm_simple_display_pipe *pipe)
@@ -368,6 +590,13 @@ static irqreturn_t mt8377_dpi_irq(int irq, void *data)
 }
 
 static const struct drm_simple_display_pipe_funcs mt8377_dpi_pipe_funcs = {
+	.reset_plane = mt8377_dpi_reset_plane,
+	.duplicate_plane_state = mt8377_dpi_duplicate_plane_state,
+	.destroy_plane_state = mt8377_dpi_destroy_plane_state,
+	.prepare_fb = mt8377_dpi_prepare_fb,
+	.cleanup_fb = mt8377_dpi_cleanup_fb,
+	.begin_fb_access = mt8377_dpi_begin_fb_access,
+	.end_fb_access = mt8377_dpi_end_fb_access,
 	.reset_crtc = mt8377_dpi_reset_crtc,
 	.duplicate_crtc_state = mt8377_dpi_duplicate_crtc_state,
 	.destroy_crtc_state = mt8377_dpi_destroy_crtc_state,
@@ -380,9 +609,39 @@ static const struct drm_simple_display_pipe_funcs mt8377_dpi_pipe_funcs = {
 	.disable_vblank = mt8377_dpi_disable_vblank,
 };
 
+static int mt8377_dpi_atomic_check(struct drm_device *dev,
+				   struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *old, *new;
+	struct drm_plane *plane;
+	int i;
+
+	/*
+	 * A live address flip can retain the old fetch format. In particular,
+	 * a transition from RGB565 to RGB888 can still fetch two bytes per
+	 * pixel. Program format, address and pitch together with DPI
+	 * disabled. Mark this before the helpers check the modeset and add
+	 * affected connectors and bridges to the commit.
+	 */
+	for_each_oldnew_plane_in_state(state, plane, old, new, i) {
+		struct drm_crtc_state *crtc;
+
+		if (!old->fb || !new->fb || !new->crtc ||
+		    mt8377_dpi_format(old->fb) == mt8377_dpi_format(new->fb))
+			continue;
+
+		crtc = drm_atomic_get_crtc_state(state, new->crtc);
+		if (IS_ERR(crtc))
+			return PTR_ERR(crtc);
+		crtc->mode_changed = true;
+	}
+
+	return drm_atomic_helper_check(dev, state);
+}
+
 static const struct drm_mode_config_funcs mt8377_dpi_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create,
-	.atomic_check = drm_atomic_helper_check,
+	.atomic_check = mt8377_dpi_atomic_check,
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
@@ -400,7 +659,11 @@ static const struct drm_driver mt8377_dpi_driver = {
 
 static int mt8377_dpi_probe(struct platform_device *pdev)
 {
-	static const u32 formats[] = { DRM_FORMAT_RGB565, DRM_FORMAT_RGB888 };
+	static const u32 formats[] = {
+		DRM_FORMAT_RGB565, DRM_FORMAT_RGB888,
+		DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
+		DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888,
+	};
 	struct device *dev = &pdev->dev;
 	struct drm_connector *connector;
 	struct mt8377_dpi *dpi;
@@ -441,6 +704,11 @@ static int mt8377_dpi_probe(struct platform_device *pdev)
 	dpi->drm.mode_config.max_height = U16_MAX;
 	ret = drm_simple_display_pipe_init(&dpi->drm, &dpi->pipe, &mt8377_dpi_pipe_funcs,
 					   formats, ARRAY_SIZE(formats), NULL, NULL);
+	if (ret)
+		return ret;
+	/* The sole plane drives RGB directly and ignores pixel alpha. */
+	ret = drm_plane_create_blend_mode_property(&dpi->pipe.plane,
+						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
 	if (ret)
 		return ret;
 	ret = drm_bridge_attach(&dpi->pipe.encoder, dpi->bridge, NULL,
@@ -524,3 +792,4 @@ drm_module_platform_driver(mt8377_dpi_platform_driver);
 
 MODULE_DESCRIPTION("MediaTek MT8377 DPI display controller");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");
