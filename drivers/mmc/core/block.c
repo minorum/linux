@@ -62,6 +62,9 @@
 #include "mmc_ops.h"
 #include "quirks.h"
 #include "sd_ops.h"
+#ifdef CONFIG_MMC_PM_KUNIT_TEST
+#include "mmc_pm_volume.h"
+#endif
 
 MODULE_ALIAS("mmc:block");
 #ifdef MODULE_PARAM_PREFIX
@@ -145,6 +148,9 @@ struct mmc_blk_data {
 	/* debugfs files (only in main mmc_blk_data) */
 	struct dentry *status_dentry;
 	struct dentry *ext_csd_dentry;
+#ifdef CONFIG_MMC_PM_KUNIT_TEST
+	struct mmc_pm_volume volume;
+#endif
 };
 
 /* Device type for RPMB character devices */
@@ -921,6 +927,14 @@ static inline int mmc_blk_part_switch(struct mmc_card *card,
 	int ret = 0;
 	struct mmc_blk_data *main_md = dev_get_drvdata(&card->dev);
 
+	/* The private queue can only confirm the user area, even after a wait. */
+	if (IS_ENABLED(CONFIG_MMC_PM_KUNIT_TEST)) {
+		if (part_type || READ_ONCE(main_md->part_curr) ||
+		    (card->ext_csd.part_config & EXT_CSD_PART_CONFIG_ACC_MASK))
+			return -EPERM;
+		return 0;
+	}
+
 	if (main_md->part_curr == part_type)
 		return 0;
 
@@ -1051,6 +1065,10 @@ static int mmc_blk_reset(struct mmc_blk_data *md, struct mmc_host *host,
 {
 	int err;
 	struct mmc_blk_data *main_md = dev_get_drvdata(&host->card->dev);
+
+	/* Fail the diagnostic read instead of resetting the card. */
+	if (IS_ENABLED(CONFIG_MMC_PM_KUNIT_TEST))
+		return -EOPNOTSUPP;
 
 	if (md->reset_done & type)
 		return -EEXIST;
@@ -2053,6 +2071,9 @@ static void mmc_blk_mq_complete_rq(struct mmc_queue *mq, struct request *req)
 static bool mmc_blk_urgent_bkops_needed(struct mmc_queue *mq,
 					struct mmc_queue_req *mqrq)
 {
+	if (IS_ENABLED(CONFIG_MMC_PM_KUNIT_TEST))
+		return false;
+
 	return mmc_card_mmc(mq->card) && !mmc_host_is_spi(mq->card->host) &&
 	       (mqrq->brq.cmd.resp[0] & R1_EXCEPTION_EVENT ||
 		mqrq->brq.stop.resp[0] & R1_EXCEPTION_EVENT);
@@ -2376,6 +2397,27 @@ static int mmc_blk_wait_for_idle(struct mmc_queue *mq, struct mmc_host *host)
 	return mmc_blk_rw_wait(mq, NULL);
 }
 
+#ifdef CONFIG_MMC_PM_KUNIT_TEST
+/* Enforce the physical bounds again after any remapping and merging. */
+static bool mmc_pm_valid_read(struct mmc_blk_data *md, struct request *req)
+{
+	struct mmc_card *card = md->queue.card;
+	unsigned int bytes = blk_rq_bytes(req);
+	sector_t start = blk_rq_pos(req);
+
+	if (req_op(req) != REQ_OP_READ || md->part_type || md->part_curr ||
+	    (card->ext_csd.part_config & EXT_CSD_PART_CONFIG_ACC_MASK))
+		return false;
+
+	if ((start == 1 && bytes == 512) || (start == 2 && bytes == SZ_16K))
+		return true;
+
+	return READ_ONCE(md->volume.live) && bytes && !(bytes & 511) &&
+	       start >= md->volume.first && start < md->volume.end &&
+	       (bytes >> 9) <= md->volume.end - start;
+}
+#endif
+
 enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
 {
 	struct mmc_blk_data *md = mq->blkdata;
@@ -2384,6 +2426,15 @@ enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
 	struct mmc_blk_data *main_md = dev_get_drvdata(&card->dev);
 	int ret;
 
+#ifdef CONFIG_MMC_PM_KUNIT_TEST
+	/* Keep partition changes, ioctls and non-read operations unreachable. */
+	if (!mmc_pm_valid_read(md, req) || host->cqe_enabled)
+		return MMC_REQ_FAILED_TO_START;
+	ret = mmc_blk_mq_issue_rw_rq(mq, req);
+	if (!ret)
+		return MMC_REQ_STARTED;
+	return ret == -EBUSY ? MMC_REQ_BUSY : MMC_REQ_FAILED_TO_START;
+#endif
 	/*
 	 * mmc_blk_reset() sets part_curr to MMC_BLK_PART_INVALID if resetting
 	 * the card failed and to the main partition if resetting the card
@@ -3369,7 +3420,7 @@ static int mmc_blk_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mmc_blk_pm_ops, mmc_blk_suspend, mmc_blk_resume);
 
-static struct mmc_driver mmc_driver = {
+static struct mmc_driver mmc_driver __maybe_unused = {
 	.drv		= {
 		.name	= "mmcblk",
 		.pm	= pm_sleep_ptr(&mmc_blk_pm_ops),
@@ -3379,6 +3430,9 @@ static struct mmc_driver mmc_driver = {
 	.shutdown	= mmc_blk_shutdown,
 };
 
+#ifdef CONFIG_MMC_PM_KUNIT_TEST
+#include "mmc_pm_test.c"
+#else
 static int __init mmc_blk_init(void)
 {
 	int res;
@@ -3433,6 +3487,7 @@ static void __exit mmc_blk_exit(void)
 
 module_init(mmc_blk_init);
 module_exit(mmc_blk_exit);
+#endif
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Multimedia Card (MMC) block device driver");

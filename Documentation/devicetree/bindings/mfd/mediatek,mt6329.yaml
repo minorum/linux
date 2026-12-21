@@ -12,7 +12,9 @@ maintainers:
 description:
   The MT6329 exposes its bank 0 registers at I2C address 0x60. This binding
   describes the fixed 3.3 V VUSB and selectable-voltage VMC regulators
-  and the auxiliary ADC. Calibration registers occupy I2C address 0x61.
+  and the auxiliary ADC. The interrupt controller can deliver events
+  for the Power and Home keys. Key interrupt selection and calibration
+  registers occupy I2C address 0x61.
 
 properties:
   compatible:
@@ -22,12 +24,35 @@ properties:
   clocks:
     maxItems: 1
     description: External 32.768 kHz reference clock.
+  interrupts:
+    maxItems: 1
+  interrupt-controller: true
+  "#interrupt-cells":
+    const: 1
+    description:
+      Interrupt number as defined in
+      dt-bindings/interrupt-controller/mediatek,mt6329.h.
+  "#address-cells":
+    const: 0
+  keys:
+    $ref: /schemas/input/mediatek,pmic-keys.yaml#
+    properties:
+      compatible:
+        const: mediatek,mt6329-keys
   mediatek,external-charger:
     type: boolean
     description:
       Battery charging uses an external charger. Disable the internal
       charger, current DAC and charger watchdog before enabling PMIC
       function devices.
+  amplifier:
+    type: object
+    additionalProperties: false
+    properties:
+      compatible:
+        const: mediatek,mt6329-speaker
+    required:
+      - compatible
   current-sensor:
     $ref: /schemas/iio/adc/mediatek,mt6329-fgadc.yaml#
   adc:
@@ -59,7 +84,8 @@ properties:
           regulator-max-microvolt:
             const: 3300000
         unevaluatedProperties: false
-      vmc:
+    patternProperties:
+      "^(vmc|vmch|vgp)$":
         type: object
         $ref: /schemas/regulator/regulator.yaml#
         properties:
@@ -71,6 +97,11 @@ properties:
             maximum: 3300000
         unevaluatedProperties: false
     additionalProperties: false
+
+dependencies:
+  interrupt-controller: [interrupts, "#interrupt-cells"]
+  "#interrupt-cells": [interrupt-controller]
+  keys: [interrupt-controller]
 
 required:
   - compatible

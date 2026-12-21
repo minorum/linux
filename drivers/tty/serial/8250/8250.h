@@ -51,7 +51,16 @@ struct uart_8250_dma {
 	unsigned char		tx_running;
 	unsigned char		tx_err;
 	unsigned char		rx_running;
+	bool			shutdown;
+	bool			tx_flushed;
+	bool			rx_failed;
+	u8			*tx_retained;
 };
+
+static inline bool serial8250_dma_failed(struct uart_8250_dma *dma)
+{
+	return dma && (dma->rx_failed || dma->tx_retained);
+}
 
 struct old_serial_port {
 	unsigned int uart;

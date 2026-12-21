@@ -26,6 +26,33 @@ config MTK_SCPSYS_PM_DOMAINS
 	  Control Processor System (SCPSYS) has several power management related
 	  tasks in the system.
 
+config MTK_MT8377_SC_KUNIT_TEST
+	bool "KUnit checks for MT8377 sleep controller" if !KUNIT_ALL_TESTS
+	depends on MTK_SCPSYS_PM_DOMAINS && SUSPEND && ARM && KUNIT=y
+	select REGMAP_MMIO
+	default KUNIT_ALL_TESTS
+	help
+	  Check CPU retention, wake timer and multimedia power guards
+	  using private registers. These tests do not enter suspend.
+
+config MTK_MT8377_CLUSTER_PM
+	def_bool y
+	depends on MTK_SCPSYS_PM_DOMAINS=y && ARCH_MEDIATEK && ARM && SMP
+	depends on MACH_MT6577 && HOTPLUG_CPU && ARM_GIC
+	depends on SUSPEND && CPU_PM && ARM_CPU_SUSPEND && CACHE_L2X0
+
+config MTK_MT8377_RESUME_TEST
+	bool "Exercise MT8377 ARM resume paths"
+	depends on MTK_MT8377_CLUSTER_PM && PM_SLEEP_DEBUG
+	help
+	  Allow a one-shot CPU0 context save, software restart through the
+	  physical resume entry and outer cache restore. With CPU hotplug
+	  and KUnit, also expose a manual CPU1 power-down and return via
+	  the ROM exchange or a direct reset vector. The direct vector
+	  replaces ROM routing until the next system reset. The first AP
+	  sleep can exercise a separately armed cluster shutdown under
+	  the controlled RAM test. Leave this option off for normal use.
+
 config MTK_MFG_PM_DOMAIN
 	bool "MediaTek MFlexGraphics power domain"
 	default ARCH_MEDIATEK

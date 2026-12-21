@@ -1103,7 +1103,7 @@ void __init setup_arch(char **cmdline_p)
 
 	setup_processor();
 	if (atags_vaddr) {
-		mdesc = setup_machine_fdt(atags_vaddr);
+		mdesc = setup_machine_fdt(atags_vaddr, __atags_pointer);
 		if (mdesc)
 			memblock_reserve(__atags_pointer,
 					 fdt_totalsize(atags_vaddr));

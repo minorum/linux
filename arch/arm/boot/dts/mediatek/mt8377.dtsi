@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/clock/mediatek,mt8377-clk.h>
+#include <dt-bindings/clock/mediatek,mt8377-mmsys.h>
+#include <dt-bindings/interconnect/mediatek,mt8377.h>
+#include <dt-bindings/memory/mediatek,mt8377-larb-port.h>
+#include <dt-bindings/power/mediatek,mt8377-power.h>
+#include <dt-bindings/reset/mediatek,mt8377-resets.h>
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&sysirq>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a9";
+			reg = <0>;
+			clocks = <&infracfg CLK_MT8377_CPU>;
+			next-level-cache = <&l2>;
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a9";
+			reg = <1>;
+			clocks = <&infracfg CLK_MT8377_CPU>;
+			next-level-cache = <&l2>;
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
+			enable-method = "mediatek,mt6577-smp";
+		};
+	};
+
+	/* Both cores share CKDIV1 and the existing full-speed supply. */
+	cpu_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-302250000 {
+			opp-hz = /bits/ 64 <302250000>;
+		};
+
+		opp-604500000 {
+			opp-hz = /bits/ 64 <604500000>;
+		};
+
+		opp-806000000 {
+			opp-hz = /bits/ 64 <806000000>;
+		};
+
+		opp-906750000 {
+			opp-hz = /bits/ 64 <906750000>;
+		};
+
+		opp-1007500000 {
+			opp-hz = /bits/ 64 <1007500000>;
+		};
+
+		opp-1209000000 {
+			opp-hz = /bits/ 64 <1209000000>;
+		};
+	};
+
+	arm-pmu {
+		compatible = "arm,cortex-a9-pmu";
+		interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 125 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-affinity = <&cpu0>, <&cpu1>;
+	};
+
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp-130000000 {
+			opp-hz = /bits/ 64 <130000000>;
+		};
+
+		opp-166833333 {
+			opp-hz = /bits/ 64 <166833333>;
+		};
+
+		opp-260000000 {
+			opp-hz = /bits/ 64 <260000000>;
+		};
+	};
+
+	clk13m: clock-13m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <13000000>;
+	};
+
+	clk26m: clock-26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+	};
+
+	clk32k: clock-32k {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <32768>;
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			polling-delay = <0>;
+			thermal-sensors = <&soc_temp 0>;
+		};
+
+		abb-thermal {
+			polling-delay = <0>;
+			thermal-sensors = <&soc_temp 1>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		dma-ranges;
+
+		toprgu: watchdog@c0000000 {
+			compatible = "mediatek,mt8377-wdt";
+			reg = <0xc0000000 0x1c>;
+			#reset-cells = <1>;
+			timeout-sec = <31>;
+		};
+
+		rtc_clock: rtc@c1003000 {
+			compatible = "mediatek,mt8377-pwrc";
+			reg = <0xc1003000 0x7c>;
+			interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_LOW>;
+			#clock-cells = <1>;
+		};
+
+		emi: memory-controller@c0003000 {
+			compatible = "mediatek,mt8377-emi";
+			reg = <0xc0003000 0x1000>;
+			clocks = <&infracfg CLK_MT8377_AXI>;
+			clock-names = "axi";
+			mediatek,smi = <&smi_common>;
+			mediatek,dramc = <&dramc>;
+			#interconnect-cells = <1>;
+		};
+
+		dramc: memory-controller@c0004000 {
+			compatible = "mediatek,mt8377-dramc";
+			reg = <0xc0004000 0x1000>;
+			clocks = <&apmixedsys CLK_MT8377_DDR>,
+				 <&apmixedsys CLK_MT8377_MEMPLL>;
+			clock-names = "dram", "mempll";
+			devfreq-events = <&emi>;
+		};
+
+		sc: power-controller@c0006000 {
+			compatible = "mediatek,mt8377-sc";
+			reg = <0xc0006000 0x1000>;
+			interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_LOW>;
+			resets = <&toprgu MT8377_TOPRGU_RST_MM1>,
+				 <&toprgu MT8377_TOPRGU_RST_MM2>;
+			reset-names = "mm1", "mm2";
+			mediatek,pericfg = <&pericfg>;
+			clocks = <&infracfg CLK_MT8377_TOP_MM>,
+				 <&infracfg CLK_MT8377_TOP_GDC>;
+			clock-names = "mm", "gdc";
+			mediatek,mmsys = <&mmsys>;
+			mediatek,infracfg = <&infracfg>;
+			#power-domain-cells = <1>;
+		};
+
+		smi_common: smi@c0008000 {
+			compatible = "mediatek,mt8377-smi-common";
+			reg = <0xc0008000 0x1000>;
+			clocks = <&infracfg CLK_MT8377_INFRA_SMI>;
+			clock-names = "smi";
+		};
+
+		larb0: larb@c2081000 {
+			compatible = "mediatek,mt8377-smi-larb";
+			reg = <0xc2081000 0x800>;
+			mediatek,smi = <&smi_common>;
+			mediatek,larb-id = <0>;
+			clocks = <&mmsys CLK_MT8377_MM_LARB0_EMI>,
+				 <&mmsys CLK_MT8377_MM_LARB0>;
+			clock-names = "smi", "smi-half";
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM1>;
+		};
+
+		m4u0: iommu@c2081800 {
+			compatible = "mediatek,mt8377-m4u";
+			reg = <0xc2081800 0x800>;
+			interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>;
+			mediatek,larb = <&larb0>;
+			#iommu-cells = <1>;
+		};
+
+		larb1: larb@c2082000 {
+			compatible = "mediatek,mt8377-smi-larb";
+			reg = <0xc2082000 0x800>;
+			mediatek,smi = <&smi_common>;
+			mediatek,larb-id = <1>;
+			clocks = <&mmsys CLK_MT8377_MM_LARB1_EMI>,
+				 <&mmsys CLK_MT8377_MM_LARB1>;
+			clock-names = "smi", "smi-half";
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM1>;
+		};
+
+		m4u1: iommu@c2082800 {
+			compatible = "mediatek,mt8377-m4u";
+			reg = <0xc2082800 0x800>;
+			interrupts = <GIC_SPI 77 IRQ_TYPE_LEVEL_HIGH>;
+			mediatek,larb = <&larb1>;
+			#iommu-cells = <1>;
+		};
+
+		larb2: larb@c2083000 {
+			compatible = "mediatek,mt8377-smi-larb";
+			reg = <0xc2083000 0x800>;
+			mediatek,smi = <&smi_common>;
+			mediatek,larb-id = <2>;
+			clocks = <&mmsys CLK_MT8377_MM_LARB2_ACP>,
+				 <&mmsys CLK_MT8377_MM_LARB2_BUS>,
+				 <&mmsys CLK_MT8377_MM_LARB2_EMI>,
+				 <&mmsys CLK_MT8377_MM_LARB2_ACP_EMI>,
+				 <&mmsys CLK_MT8377_MM_LARB2>;
+			clock-names = "acp", "bus", "smi", "acp-emi", "smi-half";
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM1>;
+		};
+
+		m4u2: iommu@c2083800 {
+			compatible = "mediatek,mt8377-m4u";
+			reg = <0xc2083800 0x800>;
+			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH>;
+			mediatek,larb = <&larb2>;
+			#iommu-cells = <1>;
+		};
+
+		larb3: larb@c20c1000 {
+			compatible = "mediatek,mt8377-smi-larb";
+			reg = <0xc20c1000 0x800>;
+			mediatek,smi = <&smi_common>;
+			mediatek,larb-id = <3>;
+			resets = <&mmsys2 MT8377_MM2_RST_LARB3>;
+			clocks = <&mmsys2 CLK_MT8377_MM2_LARB3>,
+				 <&mmsys2 CLK_MT8377_MM2_LARB3_HALF>;
+			clock-names = "smi", "smi-half";
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM2>;
+		};
+
+		afe: audio-controller@c2038000 {
+			compatible = "mediatek,mt8377-afe";
+			reg = <0xc2038000 0x7800>;
+			reg-names = "sram";
+			interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&audsys CLK_MT8377_AUD_AFE>,
+				 <&mmsys2 CLK_MT8377_MM2_GDC>,
+				 <&mmsys2 CLK_MT8377_MM2_GDC_HALF>,
+				 <&audsys CLK_MT8377_AUD_ADC>;
+			clock-names = "afe", "gdc", "gdc-half", "adc";
+			mediatek,audsys = <&audsys>;
+			#sound-dai-cells = <1>;
+			status = "disabled";
+		};
+
+		adda: audio-codec@d1140100 {
+			compatible = "mediatek,mt8377-adda";
+			reg = <0xd1140100 0x3c8>;
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		m4u3: iommu@c20c1800 {
+			compatible = "mediatek,mt8377-m4u";
+			reg = <0xc20c1800 0x800>;
+			interrupts = <GIC_SPI 90 IRQ_TYPE_LEVEL_HIGH>;
+			mediatek,larb = <&larb3>;
+			#iommu-cells = <1>;
+		};
+
+		gpu: gpu@c2060000 {
+			compatible = "mediatek,mt8377-gpu", "img,powervr-sgx531";
+			reg = <0xc2060000 0x10000>, <0xc20c4000 0x1000>;
+			reg-names = "core", "gdc";
+			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys2 CLK_MT8377_MM2_GPU>,
+				 <&mmsys2 CLK_MT8377_MM2_GDC>,
+				 <&mmsys2 CLK_MT8377_MM2_GDC_HALF>;
+			clock-names = "core", "gdc", "gdc-half";
+			resets = <&mmsys2 MT8377_MM2_RST_MFG>;
+			operating-points-v2 = <&gpu_opp_table>;
+			#cooling-cells = <2>;
+			mediatek,larb = <&larb3>;
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM2>;
+			status = "disabled";
+		};
+
+		audsys: clock-controller@c2071000 {
+			compatible = "mediatek,mt8377-audsys", "syscon";
+			reg = <0xc2071000 0x1000>;
+			clocks = <&mmsys2 CLK_MT8377_MM2_AUDIO>,
+				 <&mmsys2 CLK_MT8377_MM2_F26M>;
+			mediatek,larb = <&larb3>;
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM2>;
+			#clock-cells = <1>;
+		};
+
+		mmsys2: clock-controller@c20c0000 {
+			compatible = "mediatek,mt8377-mmsys2", "syscon";
+			reg = <0xc20c0000 0x1000>;
+			clocks = <&apmixedsys CLK_MT8377_G3D_PARENT>,
+				 <&apmixedsys CLK_MT8377_MM_PARENT>,
+				 <&infracfg CLK_MT8377_AXI>;
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM2>;
+			#reset-cells = <1>;
+			#clock-cells = <1>;
+		};
+
+		mmsys: clock-controller@c2080000 {
+			compatible = "mediatek,mt8377-mmsys", "syscon";
+			reg = <0xc2080000 0x1000>;
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM1>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		mipi_tx: clock-controller@c20a3800 {
+			compatible = "mediatek,mt8377-mipi-tx";
+			reg = <0xc20a3800 0x34>;
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM1>;
+			clocks = <&clk26m>;
+			#clock-cells = <0>;
+			mediatek,mmsys = <&mmsys>;
+			mediatek,apmixedsys = <&apmixedsys>;
+			mediatek,infracfg = <&infracfg>;
+		};
+
+		dpi: display-controller@c208c000 {
+			compatible = "mediatek,mt8377-dpi";
+			reg = <0xc208c000 0xb8>;
+			interrupts = <GIC_SPI 11 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys CLK_MT8377_MM_DPI>, <&mipi_tx>,
+				 <&infracfg CLK_MT8377_TOP_DPI>,
+				 <&infracfg CLK_MT8377_TOP_SPI>;
+			clock-names = "engine", "pll", "pixel", "interface";
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM1>;
+			mediatek,larb = <&larb1>;
+			iommus = <&m4u1 M4U_PORT_L1_DPI>;
+			interconnects = <&emi MT8377_MASTER_LARB1 &emi MT8377_DRAM>;
+			interconnect-names = "dma";
+			mediatek,mmsys = <&mmsys>;
+			status = "disabled";
+		};
+
+		spi0: spi@c2097000 {
+			compatible = "mediatek,mt8377-spi";
+			reg = <0xc2097000 0x1000>;
+			interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys CLK_MT8377_MM_SPI>;
+			clock-names = "spi-clk";
+			power-domains = <&sc MT8377_POWER_DOMAIN_MM1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		infracfg: clock-controller@c0001000 {
+			compatible = "mediatek,mt8377-infracfg";
+			reg = <0xc0001000 0x1000>;
+			clocks = <&clk26m>, <&apmixedsys CLK_MT8377_MAINPLL>,
+				 <&apmixedsys CLK_MT8377_WPLL197>,
+				 <&apmixedsys CLK_MT8377_AUDPLL>,
+				 <&apmixedsys CLK_MT8377_ARMPLL>, <&clk32k>;
+			clock-names = "clk26m", "mainpll", "wpll", "audpll", "armpll",
+				      "rtc32k";
+			#reset-cells = <1>;
+			#clock-cells = <1>;
+		};
+
+		apmixedsys: clock-controller@c0007000 {
+			compatible = "mediatek,mt8377-apmixedsys";
+			reg = <0xc0007000 0x1000>;
+			clocks = <&clk26m>, <&rtc_clock CLK_MT8377_RTC_ABB>;
+			clock-names = "clk26m", "abb32k";
+			#clock-cells = <1>;
+
+			soc_temp: thermal-sensor {
+				compatible = "mediatek,mt8377-thermal";
+				#thermal-sensor-cells = <1>;
+				io-channels = <&auxadc 5>;
+				nvmem-cells = <&ts_trim>, <&adc_offset>, <&adc_gain>,
+					      <&ts_slope>;
+				nvmem-cell-names = "sensor", "adc-offset", "adc-gain",
+						   "use-slope";
+			};
+		};
+
+		pericfg: clock-controller@c1000000 {
+			compatible = "mediatek,mt8377-pericfg";
+			reg = <0xc1000000 0x1000>;
+			clocks = <&infracfg CLK_MT8377_AXI>, <&clk26m>,
+				 <&apmixedsys CLK_MT8377_WPLL197>,
+				 <&apmixedsys CLK_MT8377_WPLL61>, <&clk13m>,
+				 <&apmixedsys CLK_MT8377_AUDPLL>;
+			clock-names = "axi", "clk26m", "wpll197", "wpll61",
+				      "clk13m", "audpll";
+			#reset-cells = <1>;
+			#clock-cells = <1>;
+		};
+
+		apdma: dma-controller@c1001400 {
+			compatible = "mediatek,mt8377-uart-dma";
+			reg = <0xc1001400 0x80>, <0xc1001480 0x80>,
+			      <0xc1001500 0x80>, <0xc1001580 0x80>,
+			      <0xc1001600 0x80>, <0xc1001680 0x80>;
+			interrupts = <GIC_SPI 65 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 66 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 67 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 68 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 69 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 70 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_APDMA>;
+			clock-names = "apdma";
+			dma-requests = <6>;
+			#dma-cells = <1>;
+		};
+
+		auxadc: adc@c1006000 {
+			compatible = "mediatek,mt8377-auxadc";
+			reg = <0xc1006000 0x100>;
+			clocks = <&pericfg CLK_MT8377_AUXADC>;
+			clock-names = "main";
+			#io-channel-cells = <1>;
+		};
+
+		pwm: pwm@c1008000 {
+			compatible = "mediatek,mt8377-pwm";
+			reg = <0xc1008000 0x210>;
+			resets = <&pericfg MT8377_PERI_RST_PWM>;
+			#pwm-cells = <2>;
+			clocks = <&infracfg CLK_MT8377_AXI>, <&pericfg CLK_MT8377_PWM456>,
+				 <&pericfg CLK_MT8377_PWM1>, <&pericfg CLK_MT8377_PWM2>,
+				 <&pericfg CLK_MT8377_PWM3>, <&pericfg CLK_MT8377_PWM456>,
+				 <&pericfg CLK_MT8377_PWM456>, <&pericfg CLK_MT8377_PWM456>,
+				 <&pericfg CLK_MT8377_PWM7>;
+			clock-names = "top", "main", "pwm1", "pwm2", "pwm3",
+				      "pwm4", "pwm5", "pwm6", "pwm7";
+			status = "disabled";
+		};
+
+		uart2: serial@c100b000 {
+			compatible = "mediatek,mt8377-uart", "mediatek,mt6577-uart";
+			reg = <0xc100b000 0x100>;
+			resets = <&pericfg MT8377_PERI_RST_UART2>;
+			interrupt-parent = <&sysirq>;
+			interrupts = <GIC_SPI 53 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_UART2>,
+				 <&pericfg CLK_MT8377_UART2>;
+			clock-names = "baud", "bus";
+			dmas = <&apdma 4>, <&apdma 5>;
+			dma-names = "tx", "rx";
+			interconnects = <&emi MT8377_MASTER_PERI &emi MT8377_DRAM>;
+			interconnect-names = "dma";
+			status = "disabled";
+		};
+
+		keypad: keypad@c100e000 {
+			compatible = "mediatek,mt8377-keypad";
+			reg = <0xc100e000 0x1c>;
+			interrupts = <GIC_SPI 71 IRQ_TYPE_EDGE_FALLING>;
+			clocks = <&pericfg CLK_MT8377_KP>;
+			clock-names = "kpd";
+			status = "disabled";
+		};
+
+		pio: pinctrl@c0005000 {
+			compatible = "mediatek,mt8377-pinctrl";
+			reg = <0xc0005000 0x1000>, <0xc000c000 0x100>;
+			reg-names = "gpio", "eint";
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		scu@c000a000 {
+			compatible = "arm,cortex-a9-scu";
+			reg = <0xc000a000 0x100>;
+		};
+
+		timer@c000a600 {
+			compatible = "arm,cortex-a9-twd-timer";
+			reg = <0xc000a600 0x20>;
+			clocks = <&infracfg CLK_MT8377_TOP_FIX>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_EDGE_RISING)>;
+		};
+
+		gic: interrupt-controller@c000b000 {
+			compatible = "arm,cortex-a9-gic";
+			reg = <0xc000b000 0x1000>, <0xc000a100 0x100>;
+			interrupt-controller;
+			#interrupt-cells = <3>;
+			#address-cells = <0>;
+			interrupt-parent = <&gic>;
+		};
+
+		sysirq: interrupt-controller@c0009050 {
+			compatible = "mediatek,mt6577-sysirq";
+			reg = <0xc0009050 0x10>;
+			interrupt-controller;
+			#interrupt-cells = <3>;
+			#address-cells = <0>;
+			interrupt-parent = <&gic>;
+		};
+
+		l2: cache-controller@c000e000 {
+			compatible = "arm,pl310-cache";
+			reg = <0xc000e000 0x1000>;
+			cache-level = <2>;
+			cache-unified;
+			cache-line-size = <32>;
+			cache-sets = <1024>;
+			cache-size = <0x80000>;
+			arm,tag-latency = <1 1 1>;
+			arm,data-latency = <3 1 2>;
+			arm,shared-override;
+			arm,filter-ranges = <0xc0000000 0x3ff00000>;
+			prefetch-data = <0>;
+			prefetch-instr = <1>;
+			arm,double-linefill = <1>;
+			arm,dynamic-clock-gating = <1>;
+			arm,standby-mode = <0>;
+		};
+
+		timer@c1002000 {
+			compatible = "mediatek,mt6577-timer";
+			reg = <0xc1002000 0x80>;
+			interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_APXGPT>;
+			clock-names = "system-clk";
+		};
+
+		charger_i2c: i2c@c1012000 {
+			compatible = "mediatek,mt6577-i2c";
+			reg = <0xc1012000 0x70>;
+			resets = <&pericfg MT8377_PERI_RST_I2C0>;
+			interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_I2C0>;
+			clock-names = "main";
+			clock-div = <16>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		pmic_i2c: i2c@c1014000 {
+			compatible = "mediatek,mt8377-i2c-dual";
+			reg = <0xc1014000 0xc0>;
+			interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_I2C_DUAL>;
+			clock-names = "main";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		efuse@c1019000 {
+			compatible = "mediatek,mt8377-efuse";
+			reg = <0xc1019000 0x1000>;
+			clocks = <&infracfg CLK_MT8377_TOP_EFUSE>;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				ts_trim: sensor@40 {
+					reg = <0x40 4>;
+				};
+
+				adc_offset: adc-offset@44 {
+					reg = <0x44 4>;
+					bits = <0 8>;
+				};
+
+				adc_gain: adc-gain@48 {
+					reg = <0x48 4>;
+					bits = <0 8>;
+				};
+
+				ts_slope: use-slope@100 {
+					reg = <0x100 4>;
+					bits = <31 1>;
+				};
+			};
+		};
+
+		usb_phy: phy@c1260800 {
+			compatible = "mediatek,mt8377-usb-phy";
+			reg = <0xc1260800 0x800>;
+			clocks = <&apmixedsys CLK_MT8377_UPLL48>, <&pericfg CLK_MT8377_USB>;
+			clock-names = "upll", "bus";
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		usb: usb@c1210000 {
+			compatible = "mediatek,mt8377-musb";
+			reg = <0xc1210000 0x1000>;
+			interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "mc";
+			clocks = <&pericfg CLK_MT8377_USB>;
+			clock-names = "bus";
+			resets = <&pericfg MT8377_PERI_RST_USB>;
+			phys = <&usb_phy>;
+			phy-names = "usb2-phy";
+			status = "disabled";
+		};
+
+		sd_slot: mmc@c1230000 {
+			compatible = "mediatek,mt8377-mmc";
+			reg = <0xc1230000 0x1000>;
+			interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_MSDC1>;
+			clock-names = "source";
+			resets = <&pericfg MT8377_PERI_RST_MSDC1>;
+			status = "disabled";
+		};
+
+		wifi_mmc: mmc@c1240000 {
+			compatible = "mediatek,mt8377-mmc";
+			reg = <0xc1240000 0x1000>;
+			interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_MSDC3>;
+			clock-names = "source";
+			resets = <&pericfg MT8377_PERI_RST_MSDC3>;
+			interconnects = <&emi MT8377_MASTER_PERI &emi MT8377_DRAM>;
+			interconnect-names = "dma";
+			status = "disabled";
+		};
+
+		emmc: mmc@c1220000 {
+			compatible = "mediatek,mt8377-mmc";
+			reg = <0xc1220000 0x1000>;
+			interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_MT8377_MSDC0>;
+			clock-names = "source";
+			resets = <&pericfg MT8377_PERI_RST_MSDC0>;
+			interconnects = <&emi MT8377_MASTER_PERI &emi MT8377_DRAM>;
+			interconnect-names = "dma";
+			status = "disabled";
+		};
+	};
+};

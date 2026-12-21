@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/mediatek,mt8377-sc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8377 sleep controller
+
+maintainers:
+  - Michal Andrzejczak <mit.mis@gmail.com>
+
+description:
+  The sleep controller controls the CPU complex and the two multimedia
+  power islands. Domain IDs are in dt-bindings/power/mediatek,mt8377-power.h.
+
+properties:
+  compatible:
+    const: mediatek,mt8377-sc
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+    description: Sleep timer pause, abort and timeout interrupt
+
+  resets:
+    items:
+      - description: System reset for MM1
+      - description: System reset for MM2
+
+  reset-names:
+    items:
+      - const: mm1
+      - const: mm2
+
+  mediatek,pericfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Peripheral clock gate status for AP sleep entry
+
+  clocks:
+    minItems: 1
+    items:
+      - description: Source shared by MM1 and MM2
+      - description: Graphics cache clock kept on while MM2 is powered
+
+  clock-names:
+    items:
+      - const: mm
+      - const: gdc
+
+  mediatek,mmsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: MM1 clock gating registers for power transitions
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Registers reporting active MIPI transmit and receive interfaces
+
+  '#power-domain-cells':
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - '#power-domain-cells'
+
+dependencies:
+  resets: [reset-names]
+  reset-names: [resets]
+  interrupts: ["mediatek,pericfg"]
+  mediatek,pericfg: [interrupts, "mediatek,infracfg"]
+  mediatek,mmsys: ["mediatek,infracfg"]
+  mediatek,infracfg: ["mediatek,mmsys"]
+
+allOf:
+  - if:
+      properties:
+        clocks:
+          minItems: 2
+    then:
+      required: [clock-names, "mediatek,mmsys"]
+    else:
+      properties:
+        clock-names: false
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt8377-clk.h>
+
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/reset/mediatek,mt8377-resets.h>
+
+    power-controller@c0006000 {
+        compatible = "mediatek,mt8377-sc";
+        reg = <0xc0006000 0x1000>;
+        interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_LOW>;
+        clocks = <&infracfg CLK_MT8377_TOP_MM>,
+                 <&infracfg CLK_MT8377_TOP_GDC>;
+        clock-names = "mm", "gdc";
+        resets = <&toprgu MT8377_TOPRGU_RST_MM1>,
+                 <&toprgu MT8377_TOPRGU_RST_MM2>;
+        reset-names = "mm1", "mm2";
+        mediatek,pericfg = <&pericfg>;
+        mediatek,mmsys = <&mmsys>;
+        mediatek,infracfg = <&infracfg>;
+        #power-domain-cells = <1>;
+    };

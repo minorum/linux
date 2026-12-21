@@ -430,16 +430,6 @@ enum sgx531_hostctl_page {
 
 #define SGX531_HOSTCTL_BYTES	(SGX531_HOSTCTL_PAGES * SZ_4K)
 
-/*
- * Command completion is a workload witness. A published arena also needs
- * this owner's independently verified stop and root detachment.
- */
-static bool sgx531_hostctl_releasable(const struct sgx531_hostctl_owner *owner)
-{
-	return !owner->published ||
-	       (owner->phase == SGX531_HOSTCTL_COMMAND_COMPLETE && owner->detach_verified);
-}
-
 #define SGX531_TRACE_FIRST_WORD	3
 #define SGX531_TRACE_COUNT	7
 #define SGX531_TRACE_GUARD	0xa5c3f17e
@@ -735,6 +725,8 @@ int pvrsgx_fw_hostctl_stage_test(struct pvrsgx_device *sdev, sgx531_hostctl_run 
 	};
 	u8 digest[SHA256_DIGEST_SIZE];
 
+	if (sdev->sgx531_ccb_root)
+		return -EBUSY;
 	if (test && test->count == ARRAY_SIZE(test->arenas))
 		return -ENOSPC;
 	if (test && test->inject)
@@ -801,13 +793,18 @@ free:
 		sha256(owner.cpu, SGX531_HOSTCTL_BYTES, test->arenas[n].digest);
 		dev_info(dev, "SGX531 recovery arena %u root %pad retained detach %u result %d\n",
 			 n, &owner.dma, owner.detach_verified, err);
-	} else if (sgx531_hostctl_releasable(&owner))
+	} else if (!owner.published) {
 		dma_free_coherent(dev, SGX531_HOSTCTL_BYTES, owner.cpu, owner.dma);
-	else {
-		sdev->sgx531_retained_root = owner.cpu;
-		sdev->sgx531_retained_dma = owner.dma;
-		dev_err(dev, "SGX531 CCB root %pad verification failed (%d); retaining DMA and power\n",
-			&owner.dma, err);
+	} else {
+		/* Command completion and detach cannot prove that writes drained. */
+		sdev->sgx531_ccb_root = owner.cpu;
+		sdev->sgx531_ccb_dma = owner.dma;
+		if (err)
+			dev_err(dev, "SGX531 CCB root %pad verification failed (%d); retaining DMA and power\n",
+				&owner.dma, err);
+		else
+			dev_info(dev, "SGX531 CCB root %pad retained with power after completion\n",
+				 &owner.dma);
 	}
 release:
 	release_firmware(blob);

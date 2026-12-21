@@ -104,35 +104,65 @@ static struct arm_dma_buffer *arm_dma_buffer_find(void *virt)
  *
  */
 
+/*
+ * A single scatterlist entry can straddle the end of the linear map.
+ * Keep one cache operation for its lowmem prefix, then map one page at
+ * a time.  max_low_pfn is the first PFN outside ZONE_NORMAL.
+ */
+static size_t dma_lowmem_size(phys_addr_t phys, size_t size)
+{
+	unsigned long pfn = PHYS_PFN(phys);
+	size_t bytes;
+
+	if (!IS_ENABLED(CONFIG_HIGHMEM))
+		return size;
+	if (pfn >= max_low_pfn)
+		return 0;
+
+	bytes = PFN_PHYS(max_low_pfn - pfn) - offset_in_page(phys);
+	return min(size, bytes);
+}
+
+static void dma_prep_area(void *addr, size_t size, int coherent_flag, bool clear)
+{
+	if (clear)
+		memset(addr, 0, size);
+	if (coherent_flag != COHERENT)
+		dmac_flush_range(addr, addr + size);
+}
+
+static void __dma_prep_buffer(struct page *page, size_t size, int coherent_flag,
+			      bool clear)
+{
+	phys_addr_t base = page_to_phys(page);
+	size_t off = dma_lowmem_size(base, size);
+
+	if (off)
+		dma_prep_area(page_address(page), off, coherent_flag, clear);
+
+	for (; off < size; off += PAGE_SIZE) {
+		void *ptr = kmap_local_page(phys_to_page(base + off));
+
+		dma_prep_area(ptr, PAGE_SIZE, coherent_flag, clear);
+		kunmap_local(ptr);
+	}
+
+	if (coherent_flag != COHERENT)
+		outer_flush_range(base, base + size);
+}
+
 static void __dma_clear_buffer(struct page *page, size_t size, int coherent_flag)
 {
-	/*
-	 * Ensure that the allocated pages are zeroed, and that any data
-	 * lurking in the kernel direct-mapped region is invalidated.
-	 */
-	if (PageHighMem(page)) {
-		phys_addr_t base = __pfn_to_phys(page_to_pfn(page));
-		phys_addr_t end = base + size;
-		while (size > 0) {
-			void *ptr = kmap_atomic(page);
-			memset(ptr, 0, PAGE_SIZE);
-			if (coherent_flag != COHERENT)
-				dmac_flush_range(ptr, ptr + PAGE_SIZE);
-			kunmap_atomic(ptr);
-			page++;
-			size -= PAGE_SIZE;
-		}
-		if (coherent_flag != COHERENT)
-			outer_flush_range(base, end);
-	} else {
-		void *ptr = page_address(page);
-		memset(ptr, 0, size);
-		if (coherent_flag != COHERENT) {
-			dmac_flush_range(ptr, ptr + size);
-			outer_flush_range(__pa(ptr), __pa(ptr) + size);
-		}
-	}
+	__dma_prep_buffer(page, size, coherent_flag, true);
 }
+
+#ifdef CONFIG_ARCH_HAS_DMA_PREP_COHERENT
+void arch_dma_prep_coherent(struct page *page, size_t size)
+{
+	/* The common IOMMU DMA allocator has already zeroed these pages. */
+	__dma_prep_buffer(page, PAGE_ALIGN(size), NORMAL, false);
+}
+#endif
 
 /*
  * Allocate a DMA buffer for 'dev' of size 'size' using the
@@ -388,6 +418,33 @@ static int __free_from_pool(void *start, size_t size)
 	return 1;
 }
 
+#ifdef CONFIG_IOMMU_DMA_USE_POOL
+/* Reuse the ARM coherent pool for atomic, non-coherent IOMMU mappings. */
+struct page *dma_alloc_from_pool(struct device *dev, size_t size,
+		void **cpu_addr, gfp_t flags, unsigned long attrs,
+		bool (*phys_addr_ok)(struct device *, phys_addr_t, size_t))
+{
+	struct page *page;
+	void *ptr = __alloc_from_pool(size, &page);
+
+	if (!ptr)
+		return NULL;
+	if (phys_addr_ok && !phys_addr_ok(dev, page_to_phys(page), size)) {
+		__free_from_pool(ptr, size);
+		return NULL;
+	}
+
+	memset(ptr, 0, size);
+	*cpu_addr = ptr;
+	return page;
+}
+
+bool dma_free_from_pool(struct device *dev, void *start, size_t size)
+{
+	return atomic_pool && __free_from_pool(start, size);
+}
+#endif
+
 static void *__alloc_from_contiguous(struct device *dev, size_t size,
 				     pgprot_t prot, struct page **ret_page,
 				     const void *caller, bool want_vaddr,
@@ -628,47 +685,32 @@ static void dma_cache_maint_page(phys_addr_t phys, size_t size,
 	enum dma_data_direction dir,
 	void (*op)(const void *, size_t, int))
 {
-	unsigned long offset = offset_in_page(phys);
-	unsigned long pfn = __phys_to_pfn(phys);
-	size_t left = size;
+	size_t done = dma_lowmem_size(phys, size);
 
-	/*
-	 * A single sg entry may refer to multiple physically contiguous
-	 * pages.  But we still need to process highmem pages individually.
-	 * If highmem is not configured then the bulk of this loop gets
-	 * optimized out.
-	 */
-	do {
-		size_t len = left;
+	if (done)
+		op(phys_to_virt(phys), done, dir);
+
+	while (done < size) {
+		phys_addr_t addr = phys + done;
+		size_t offset = offset_in_page(addr);
+		size_t len = min_t(size_t, size - done, PAGE_SIZE - offset);
 		void *vaddr;
 
-		phys = __pfn_to_phys(pfn);
-		if (PhysHighMem(phys)) {
-			if (len + offset > PAGE_SIZE)
-				len = PAGE_SIZE - offset;
-
-			if (cache_is_vipt_nonaliasing()) {
-				vaddr = kmap_atomic_pfn(pfn);
-				op(vaddr + offset, len, dir);
-				kunmap_atomic(vaddr);
-			} else {
-				struct page *page = phys_to_page(phys);
-
-				vaddr = kmap_high_get(page);
-				if (vaddr) {
-					op(vaddr + offset, len, dir);
-					kunmap_high(page);
-				}
-			}
+		if (cache_is_vipt_nonaliasing()) {
+			vaddr = kmap_local_pfn(PHYS_PFN(addr));
+			op(vaddr + offset, len, dir);
+			kunmap_local(vaddr);
 		} else {
-			phys += offset;
-			vaddr = phys_to_virt(phys);
-			op(vaddr, len, dir);
+			struct page *page = phys_to_page(addr);
+
+			vaddr = kmap_high_get(page);
+			if (vaddr) {
+				op(vaddr + offset, len, dir);
+				kunmap_high(page);
+			}
 		}
-		offset = 0;
-		pfn++;
-		left -= len;
-	} while (left);
+		done += len;
+	}
 }
 
 /*

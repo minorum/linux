@@ -10,12 +10,15 @@ maintainers:
   - Michal Andrzejczak <mit.mis@gmail.com>
 
 description:
-  The peripheral controller provides the PWM functional reference and clock
-  gates, the dual I2C gate, and the MSDC0 and MSDC3 source selectors and gates. PWM
-  channels4 through6 share one gate. MSDC0 and MSDC3 support the 26MHz and nominal
-  WPLL197MHz source selections. USB supports the nominal WPLL61MHz source;
-  its alternative source is not supported. UART2 uses the AXI clock divided
-  by four and has an independent gate.
+  PERICFG gates peripheral clocks, selects MSDC and NAND clock sources and
+  controls peripheral reset lines. PWM channels 4 through 6 share a gate.
+  The modem SIM and HIF gates and keypad gate are outside the application
+  processor clock mask. The keypad clock is read-only and can be used
+  while its gate is already open.
+  The infrared peripheral gate controls event delivery.
+  The minimum turnaround timer has a separate divide-by-eight input from
+  the shared 61.44 MHz branch. The optional audio PLL supplies a third
+  MSDC clock source.
 
 properties:
   compatible:
@@ -25,13 +28,19 @@ properties:
   reg:
     maxItems: 1
   clocks:
-    maxItems: 4
+    minItems: 4
+    maxItems: 6
   clock-names:
+    minItems: 4
     items:
       - const: axi
       - const: clk26m
       - const: wpll197
       - const: wpll61
+      - const: clk13m
+      - const: audpll
+  '#reset-cells':
+    const: 1
   '#clock-cells':
     const: 1
 

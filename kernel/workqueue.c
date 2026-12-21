@@ -8947,3 +8947,7 @@ static int __init workqueue_unbound_cpus_setup(char *str)
 	return 1;
 }
 __setup("workqueue.unbound_cpus=", workqueue_unbound_cpus_setup);
+
+#ifdef CONFIG_WORKQUEUE_KUNIT_TEST
+#include "workqueue_kunit.c"
+#endif

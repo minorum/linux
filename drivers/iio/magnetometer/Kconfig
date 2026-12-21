@@ -128,6 +128,18 @@ config HID_SENSOR_MAGNETOMETER_3D
 	  Say yes here to build support for the HID SENSOR
 	  Magnetometer 3D.
 
+config MMC3280MA
+	tristate "MEMSIC MMC3280MA 3-axis magnetic sensor"
+	depends on I2C
+	select IIO_BUFFER
+	select IIO_TRIGGERED_BUFFER
+	help
+	  Say yes here to build support for the MEMSIC MMC3280MA I2C
+	  magnetometer, including triggered three-axis sampling.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called mmc3280ma.
+
 config MMC35240
 	tristate "MEMSIC MMC35240 3-axis magnetic sensor"
 	select REGMAP_I2C

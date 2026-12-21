@@ -10,8 +10,8 @@ maintainers:
   - Michal Andrzejczak <mit.mis@gmail.com>
 
 description:
-  Peripheral-only PIO controller with a separate USB PHY. Controller reset
-  uses the local software reset register.
+  Peripheral-only PIO controller with a separate USB PHY. The PERICFG
+  interface reset is separate from the local software reset register.
 
 allOf:
   - $ref: usb-drd.yaml#
@@ -39,6 +39,9 @@ properties:
 
   clock-names:
     const: bus
+
+  resets:
+    maxItems: 1
 
   phys:
     maxItems: 1

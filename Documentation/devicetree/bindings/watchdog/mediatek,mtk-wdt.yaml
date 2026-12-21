@@ -25,7 +25,6 @@ allOf:
     then:
       properties:
         interrupts: false
-        '#reset-cells': false
         mediatek,disable-extrst: false
         mediatek,reset-by-toprgu: false
         timeout-sec:
@@ -94,6 +93,9 @@ properties:
 
   '#reset-cells':
     const: 1
+    description: |
+      For MT6577 and MT8377 the AP owns the two multimedia resets in
+      dt-bindings/reset/mediatek,mt8377-resets.h. The modem is separate.
 
 required:
   - compatible

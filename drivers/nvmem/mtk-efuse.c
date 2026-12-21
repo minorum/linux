@@ -4,20 +4,86 @@
  * Author: Andrew-CT Chen <andrew-ct.chen@mediatek.com>
  */
 
+#include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/io.h>
 #include <linux/nvmem-provider.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/unaligned.h>
 
 struct mtk_efuse_pdata {
 	bool uses_post_processing;
+	bool thermal_only;
 };
 
 struct mtk_efuse_priv {
 	void __iomem *base;
 };
+
+/* Only the thermal calibration fields have a verified read contract here. */
+static const struct nvmem_keepout mt8377_efuse_keepout[] = {
+	{ .start = 0, .end = 0x40 },
+	{ .start = 0x4c, .end = 0x100 },
+};
+
+static int mt8377_efuse_read(void *context, unsigned int reg, void *val, size_t bytes)
+{
+	struct mtk_efuse_priv *priv = context;
+	u32 mask;
+
+	if (!IS_ALIGNED(reg, 4) || !IS_ALIGNED(bytes, 4))
+		return -EINVAL;
+
+	while (bytes) {
+		switch (reg) {
+		case 0x40:	/* Sensor reference, slope and calibration temperature */
+			mask = U32_MAX;
+			break;
+		case 0x44:	/* ADC offset */
+		case 0x48:	/* ADC gain */
+			mask = GENMASK(7, 0);
+			break;
+		case 0x100:	/* Slope trim present */
+			mask = BIT(31);
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		put_unaligned_le32(readl(priv->base + reg) & mask, val);
+		reg += sizeof(u32);
+		val += sizeof(u32);
+		bytes -= sizeof(u32);
+	}
+
+	return 0;
+}
+
+static int mt8377_efuse_register(struct device *dev, struct nvmem_config *config)
+{
+	struct nvmem_device *nvmem;
+	struct clk *clk;
+
+	if (config->size < 0x104)
+		return -EINVAL;
+	clk = devm_clk_get_enabled(dev, NULL);
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "cannot acquire efuse clock\n");
+
+	config->stride = 4;
+	config->word_size = 4;
+	config->size = 0x104;
+	config->type = NVMEM_TYPE_OTP;
+	config->read_only = true;
+	config->root_only = true;
+	config->keepout = mt8377_efuse_keepout;
+	config->nkeepout = ARRAY_SIZE(mt8377_efuse_keepout);
+	config->reg_read = mt8377_efuse_read;
+	nvmem = devm_nvmem_register(dev, config);
+	return PTR_ERR_OR_ZERO(nvmem);
+}
 
 static int mtk_reg_read(void *context,
 			unsigned int reg, void *_val, size_t bytes)
@@ -78,13 +144,16 @@ static int mtk_efuse_probe(struct platform_device *pdev)
 		return PTR_ERR(priv->base);
 
 	pdata = device_get_match_data(dev);
+	econfig.size = resource_size(res);
+	econfig.priv = priv;
+	econfig.dev = dev;
+	if (pdata->thermal_only)
+		return mt8377_efuse_register(dev, &econfig);
+
 	econfig.add_legacy_fixed_of_cells = true;
 	econfig.stride = 1;
 	econfig.word_size = 1;
 	econfig.reg_read = mtk_reg_read;
-	econfig.size = resource_size(res);
-	econfig.priv = priv;
-	econfig.dev = dev;
 	if (pdata->uses_post_processing)
 		econfig.fixup_dt_cell_info = &mtk_efuse_fixup_dt_cell_info;
 	nvmem = devm_nvmem_register(dev, &econfig);
@@ -100,6 +169,10 @@ static int mtk_efuse_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static const struct mtk_efuse_pdata mtk_mt8377_efuse_pdata = {
+	.thermal_only = true,
+};
+
 static const struct mtk_efuse_pdata mtk_mt8186_efuse_pdata = {
 	.uses_post_processing = true,
 };
@@ -111,6 +184,7 @@ static const struct mtk_efuse_pdata mtk_efuse_pdata = {
 static const struct of_device_id mtk_efuse_of_match[] = {
 	{ .compatible = "mediatek,mt8173-efuse", .data = &mtk_efuse_pdata },
 	{ .compatible = "mediatek,mt8186-efuse", .data = &mtk_mt8186_efuse_pdata },
+	{ .compatible = "mediatek,mt8377-efuse", .data = &mtk_mt8377_efuse_pdata },
 	{ .compatible = "mediatek,efuse", .data = &mtk_efuse_pdata },
 	{/* sentinel */},
 };

@@ -17,6 +17,16 @@ maintainers:
 allOf:
   - $ref: nvmem.yaml#
   - $ref: nvmem-deprecated-cells.yaml#
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt8377-efuse
+    then:
+      required:
+        - clocks
+    else:
+      properties:
+        clocks: false
 
 properties:
   $nodename:
@@ -58,8 +68,12 @@ properties:
           - const: mediatek,efuse
       - const: mediatek,mt8173-efuse
         deprecated: true
+      - const: mediatek,mt8377-efuse
 
   reg:
+    maxItems: 1
+
+  clocks:
     maxItems: 1
 
 required:

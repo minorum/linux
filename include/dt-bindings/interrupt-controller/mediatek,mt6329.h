@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+#ifndef _DT_BINDINGS_INTERRUPT_CONTROLLER_MT6329_H
+#define _DT_BINDINGS_INTERRUPT_CONTROLLER_MT6329_H
+
+/* Bank 0 interrupt status bits, in register order. */
+#define MT6329_IRQ_WATCHDOG	0
+#define MT6329_IRQ_PWRKEY	1
+#define MT6329_IRQ_THR_L	2
+#define MT6329_IRQ_THR_H	3
+#define MT6329_IRQ_VBATON_UNDET	4
+#define MT6329_IRQ_BVALID_DET	5
+#define MT6329_IRQ_CHRDET	6
+#define MT6329_IRQ_OV		7
+#define MT6329_IRQ_SPKL_AB_OC	8
+#define MT6329_IRQ_SPKR_AB_OC	9
+#define MT6329_IRQ_SPKL_D_OC	10
+#define MT6329_IRQ_SPKR_D_OC	11
+#define MT6329_IRQ_LOW_BAT	12
+#define MT6329_IRQ_HIGH_BAT	13
+#define MT6329_IRQ_FG_BAT_L	14
+#define MT6329_IRQ_FG_BAT_H	15
+#define MT6329_IRQ_LDO_OC	18
+#define MT6329_IRQ_VPA_OC	19
+#define MT6329_IRQ_VRF18_OC	20
+#define MT6329_IRQ_HOMEKEY	21
+
+#endif

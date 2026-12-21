@@ -2,6 +2,7 @@
 #include <linux/etherdevice.h>
 #include <linux/bottom_half.h>
 #include <linux/mmc/sdio_func.h>
+#include <linux/pm_runtime.h>
 #include <linux/unaligned.h>
 #include <net/mac80211.h>
 
@@ -194,6 +195,11 @@ static void mt6628_mac_regulatory(struct wiphy *wiphy, struct regulatory_request
 	mt6628_mac_scan_cancel(mac);
 	if (request)
 		memcpy(mac->alpha2, request->alpha2, 2);
+	/* Apply the saved policy on start if there is no active MAC. */
+	if (!READ_ONCE(mac->started)) {
+		mutex_unlock(&mac->mutex);
+		return;
+	}
 	ret = mt6628_mac_policy(mac);
 	if (!ret && mac->peer_created &&
 	    (!(mac->channel_mask & BIT(mac->channel - 1)) ||
@@ -872,25 +878,36 @@ static int mt6628_mac_start(struct ieee80211_hw *hw)
 	struct mt6628_mac *mac = hw->priv;
 	u8 command[4] = { 0, 1 };
 	unsigned long flags;
-	int ret = atomic_read(&mac->dev->error);
+	int ret;
 
+	if (mac->dev->can_power_off) {
+		ret = pm_runtime_resume_and_get(&mac->dev->func->dev);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = atomic_read(&mac->dev->error);
 	if (ret == -EREMOTEIO && atomic_read(&mac->restart_pending))
 		ret = mt6628_mac_recover(mac);
 	atomic_set(&mac->restart_pending, 0);
 	if (ret)
-		return ret;
+		goto put;
 	mutex_lock(&mac->mutex);
 	ret = mt6628_mac_policy(mac);
 	if (!ret)
 		ret = mt6628_sdio_set(mac->dev, 0x15, command, sizeof(command));
 	mutex_unlock(&mac->mutex);
 	if (ret)
-		return ret;
+		goto put;
 	spin_lock_irqsave(&mac->tx.lock, flags);
 	mac->rx_generation++;
-	mac->started = true;
+	WRITE_ONCE(mac->started, true);
 	spin_unlock_irqrestore(&mac->tx.lock, flags);
 	return 0;
+put:
+	if (mac->dev->can_power_off)
+		pm_runtime_put_autosuspend(&mac->dev->func->dev);
+	return ret;
 }
 
 static void mt6628_mac_stop(struct ieee80211_hw *hw, bool suspend)
@@ -904,7 +921,7 @@ static void mt6628_mac_stop(struct ieee80211_hw *hw, bool suspend)
 	wiphy_work_flush(hw->wiphy, &mac->key_work);
 	spin_lock_irqsave(&mac->tx.lock, flags);
 	mac->rx_generation++;
-	mac->started = false;
+	WRITE_ONCE(mac->started, false);
 	spin_unlock_irqrestore(&mac->tx.lock, flags);
 	cancel_work_sync(&mac->tx_work);
 	mutex_lock(&mac->mutex);
@@ -921,6 +938,8 @@ static void mt6628_mac_stop(struct ieee80211_hw *hw, bool suspend)
 		ieee80211_free_txskb(hw, skb);
 	if (ret)
 		mt6628_sdio_fault(mac->dev, ret);
+	if (mac->dev->can_power_off)
+		pm_runtime_put_autosuspend(&mac->dev->func->dev);
 }
 
 static int mt6628_mac_delete_key(struct mt6628_mac *mac, unsigned int slot)
@@ -1150,9 +1169,19 @@ next:
 	}
 }
 
-u32 mt6628_radio_rx_generation(struct mt6628_dev *dev)
+bool mt6628_radio_rx_generation(struct mt6628_dev *dev, u32 *generation)
 {
-	return dev->wiphy ? READ_ONCE(mt6628_mac_priv(dev->wiphy)->rx_generation) : 0;
+	struct mt6628_mac *mac;
+
+	if (!dev->wiphy)
+		return false;
+
+	mac = mt6628_mac_priv(dev->wiphy);
+	if (!READ_ONCE(mac->started))
+		return false;
+
+	*generation = READ_ONCE(mac->rx_generation);
+	return true;
 }
 
 void mt6628_radio_control_rx(struct mt6628_dev *dev,

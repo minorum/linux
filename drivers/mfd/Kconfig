@@ -1200,11 +1200,23 @@ config MFD_MT6329
 	depends on I2C
 	select MFD_CORE
 	select REGMAP_I2C
+	select REGMAP_IRQ
 	help
 	  Say yes here to enable shared register access for the MediaTek
 	  MT6329 power management IC over I2C. This driver initializes
-	  the PMIC and creates its regulator and ADC function devices.
+	  its interrupt controller, regulators, ADC and key devices.
 	  Enable the individual function drivers separately to use them.
+
+config MFD_MT6329_IRQ_KUNIT_TEST
+	bool "MT6329 interrupt output hardware test"
+	depends on MFD_MT6329=y && PINCTRL_MT8377 && KUNIT=y && KUNIT_DEBUGFS
+	depends on !KUNIT_AUTORUN_ENABLED
+	help
+	  Manually exercise the MT6329 IRQ domain using BVALID and fuel
+	  gauge notifications. On a board without a PMIC interrupt in
+	  the device tree, sample the pads while masking those sources.
+	  Masking drops pending indications. The test leaves the key
+	  and reset controls alone. Enable only on an isolated test system.
 
 config MFD_MT6397
 	tristate "MediaTek MT6397 PMIC Support"

@@ -10,8 +10,9 @@ maintainers:
   - Michal Andrzejczak <mit.mis@gmail.com>
 
 description:
-  The infrastructure controller selects and divides the AXI clock. The WPLL
-  input is needed when that source is selected by firmware.
+  The infrastructure controller selects and divides the CPU and AXI clocks,
+  provides the Cortex-A9 peripheral clock, gates the top-level clocks
+  and controls infrastructure resets.
 
 properties:
   compatible:
@@ -22,13 +23,18 @@ properties:
     maxItems: 1
   clocks:
     minItems: 2
-    maxItems: 3
+    maxItems: 6
   clock-names:
     minItems: 2
     items:
       - const: clk26m
       - const: mainpll
       - const: wpll
+      - const: audpll
+      - const: armpll
+      - const: rtc32k
+  '#reset-cells':
+    const: 1
   '#clock-cells':
     const: 1
 

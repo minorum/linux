@@ -166,13 +166,22 @@ static int mt6329_auxadc_read_once(struct mt6397_auxadc *adc,
 				   const struct iio_chan_spec *chan, int *val)
 {
 	struct regmap *map = adc->regmap;
-	unsigned int low, high;
+	unsigned int control, low, high;
 	int ret;
 
-	ret = regmap_clear_bits(map, MT6329_AUXADC_CON0, MT6329_AUXADC_START);
+	/*
+	 * The channel mutex covers the entire burst. Verify a fresh edge
+	 * is possible and use the same control byte to drop START after
+	 * reading the result. A stuck START could reuse the last sample.
+	 */
+	ret = regmap_read(map, MT6329_AUXADC_CON0, &control);
 	if (ret)
 		return ret;
-	ret = regmap_set_bits(map, MT6329_AUXADC_CON0, MT6329_AUXADC_START);
+	if (control & MT6329_AUXADC_START || !(control & MT6329_AUXADC_TRIM_COMP) ||
+	    FIELD_GET(MT6329_AUXADC_CHSEL, control) != chan->address)
+		return -EIO;
+
+	ret = regmap_write(map, MT6329_AUXADC_CON0, control | MT6329_AUXADC_START);
 	if (ret)
 		return ret;
 	fsleep(MT6397_AUXADC_START_US);
@@ -189,6 +198,9 @@ static int mt6329_auxadc_read_once(struct mt6397_auxadc *adc,
 		return ret;
 	if (!(high & MT6329_AUXADC_READY))
 		return -EIO;
+	ret = regmap_write(map, MT6329_AUXADC_CON0, control);
+	if (ret)
+		return ret;
 	*val = low | FIELD_GET(MT6329_AUXADC_HIGH, high) << 8;
 
 	return 0;

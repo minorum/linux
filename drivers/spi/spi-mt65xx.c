@@ -10,6 +10,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/gpio/consumer.h>
@@ -118,6 +119,8 @@
  * @must_tx:		Must explicitly send dummy TX bytes to do RX only transfer
  * @enhance_timing:	Enable adjusting cfg register to enhance time accuracy
  * @dma_ext:		DMA address extension supported
+ * @no_clk_mux:		The controller has a single gated clock input
+ * @fifo_only:		Use the FIFO for all transfers
  * @no_need_unprepare:	Don't unprepare the SPI clk during runtime
  * @ipm_design:		Adjust/extend registers to support IPM design IP features
  */
@@ -126,6 +129,8 @@ struct mtk_spi_compatible {
 	bool must_tx;
 	bool enhance_timing;
 	bool dma_ext;
+	bool no_clk_mux;
+	bool fifo_only;
 	bool no_need_unprepare;
 	bool ipm_design;
 };
@@ -150,6 +155,7 @@ struct mtk_spi_compatible {
  * @dev_comp:		Device data structure
  * @qos_request:	QoS request
  * @spi_clk_hz:		Current SPI clock in Hz
+ * @msg_irq:		IRQ enabled only while the controller is powered for a message
  * @spimem_done:	SPI-MEM operation completion
  * @use_spimem:		Enables SPI-MEM
  * @dev:		Device pointer
@@ -170,6 +176,7 @@ struct mtk_spi {
 	const struct mtk_spi_compatible *dev_comp;
 	struct pm_qos_request qos_request;
 	u32 spi_clk_hz;
+	int msg_irq;
 	struct completion spimem_done;
 	bool use_spimem;
 	struct device *dev;
@@ -210,6 +217,12 @@ static const struct mtk_spi_compatible mt8183_compat = {
 	.need_pad_sel = true,
 	.must_tx = true,
 	.enhance_timing = true,
+};
+
+static const struct mtk_spi_compatible mt8377_compat = {
+	.must_tx = true,
+	.no_clk_mux = true,
+	.fifo_only = true,
 };
 
 static const struct mtk_spi_compatible mt6893_compat = {
@@ -273,6 +286,9 @@ static const struct of_device_id mtk_spi_of_match[] = {
 	},
 	{ .compatible = "mediatek,mt8192-spi",
 		.data = (void *)&mt6765_compat,
+	},
+	{ .compatible = "mediatek,mt8377-spi",
+		.data = &mt8377_compat,
 	},
 	{ .compatible = "mediatek,mt6893-spi",
 		.data = (void *)&mt6893_compat,
@@ -471,7 +487,17 @@ static int mtk_spi_hw_init(struct spi_controller *host,
 static int mtk_spi_prepare_message(struct spi_controller *host,
 				   struct spi_message *msg)
 {
-	return mtk_spi_hw_init(host, msg->spi);
+	struct mtk_spi *mdata = spi_controller_get_devdata(host);
+	int ret;
+
+	ret = mtk_spi_hw_init(host, msg->spi);
+	if (!ret && mdata->msg_irq) {
+		/* Clear any latched status before unmasking the level IRQ. */
+		readl(mdata->base + SPI_STATUS0_REG);
+		enable_irq(mdata->msg_irq);
+	}
+
+	return ret;
 }
 
 static int mtk_spi_unprepare_message(struct spi_controller *host,
@@ -479,6 +505,8 @@ static int mtk_spi_unprepare_message(struct spi_controller *host,
 {
 	struct mtk_spi *mdata = spi_controller_get_devdata(host);
 
+	if (mdata->msg_irq)
+		disable_irq(mdata->msg_irq);
 	cpu_latency_qos_update_request(&mdata->qos_request, PM_QOS_DEFAULT_VALUE);
 	return 0;
 }
@@ -676,9 +704,9 @@ static int mtk_spi_fifo_transfer(struct spi_controller *host,
 	mtk_spi_setup_packet(host);
 
 	if (xfer->tx_buf) {
-		cnt = xfer->len / 4;
+		cnt = mdata->xfer_len / 4;
 		iowrite32_rep(mdata->base + SPI_TX_DATA_REG, xfer->tx_buf, cnt);
-		remainder = xfer->len % 4;
+		remainder = mdata->xfer_len % 4;
 		if (remainder > 0) {
 			reg_val = 0;
 			memcpy(&reg_val, xfer->tx_buf + (cnt * 4), remainder);
@@ -769,6 +797,11 @@ static bool mtk_spi_can_dma(struct spi_controller *host,
 			    struct spi_device *spi,
 			    struct spi_transfer *xfer)
 {
+	struct mtk_spi *mdata = spi_controller_get_devdata(host);
+
+	if (mdata->dev_comp->fifo_only)
+		return false;
+
 	/* Buffers for DMA transactions must be 4-byte aligned */
 	return (xfer->len > MTK_SPI_MAX_FIFO_SIZE &&
 		(unsigned long)xfer->tx_buf % 4 == 0 &&
@@ -886,6 +919,8 @@ static irqreturn_t mtk_spi_interrupt(int irq, void *dev_id)
 	u32 reg_val;
 
 	reg_val = readl(mdata->base + SPI_STATUS0_REG);
+	if (mdata->msg_irq && !(reg_val & (BIT(0) | MTK_SPI_PAUSE_INT_STATUS)))
+		return IRQ_NONE;
 	if (reg_val & MTK_SPI_PAUSE_INT_STATUS)
 		mdata->state = MTK_SPI_PAUSED;
 	else
@@ -1172,6 +1207,26 @@ static const struct spi_controller_mem_caps mtk_spi_mem_caps = {
 	.per_op_freq = true,
 };
 
+static int mtk_spi_set_parent(struct device *dev, struct mtk_spi *mdata)
+{
+	int ret;
+
+	mdata->parent_clk = devm_clk_get(dev, "parent-clk");
+	if (IS_ERR(mdata->parent_clk))
+		return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
+				     "failed to get parent-clk\n");
+
+	mdata->sel_clk = devm_clk_get(dev, "sel-clk");
+	if (IS_ERR(mdata->sel_clk))
+		return dev_err_probe(dev, PTR_ERR(mdata->sel_clk), "failed to get sel-clk\n");
+
+	ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to clk_set_parent\n");
+
+	return 0;
+}
+
 static int mtk_spi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1253,15 +1308,6 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	else
 		dma_set_max_seg_size(dev, SZ_256K);
 
-	mdata->parent_clk = devm_clk_get(dev, "parent-clk");
-	if (IS_ERR(mdata->parent_clk))
-		return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
-				     "failed to get parent-clk\n");
-
-	mdata->sel_clk = devm_clk_get(dev, "sel-clk");
-	if (IS_ERR(mdata->sel_clk))
-		return dev_err_probe(dev, PTR_ERR(mdata->sel_clk), "failed to get sel-clk\n");
-
 	mdata->spi_clk = devm_clk_get(dev, "spi-clk");
 	if (IS_ERR(mdata->spi_clk))
 		return dev_err_probe(dev, PTR_ERR(mdata->spi_clk), "failed to get spi-clk\n");
@@ -1270,9 +1316,11 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	if (IS_ERR(mdata->spi_hclk))
 		return dev_err_probe(dev, PTR_ERR(mdata->spi_hclk), "failed to get hclk\n");
 
-	ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "failed to clk_set_parent\n");
+	if (!mdata->dev_comp->no_clk_mux) {
+		ret = mtk_spi_set_parent(dev, mdata);
+		if (ret)
+			return ret;
+	}
 
 	ret = clk_prepare_enable(mdata->spi_hclk);
 	if (ret < 0)
@@ -1285,6 +1333,11 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	}
 
 	mdata->spi_clk_hz = clk_get_rate(mdata->spi_clk);
+	if (mdata->dev_comp->fifo_only) {
+		host->min_speed_hz = DIV_ROUND_UP(mdata->spi_clk_hz, 512);
+		host->max_speed_hz = mdata->spi_clk_hz / 2;
+		mdata->msg_irq = irq;
+	}
 
 	if (mdata->dev_comp->no_need_unprepare) {
 		clk_disable(mdata->spi_clk);
@@ -1316,9 +1369,13 @@ static int mtk_spi_probe(struct platform_device *pdev)
 
 	ret = devm_request_threaded_irq(dev, irq, mtk_spi_interrupt,
 					mtk_spi_interrupt_thread,
-					IRQF_ONESHOT, dev_name(dev), host);
+					IRQF_ONESHOT | (mdata->msg_irq ? IRQF_NO_AUTOEN : 0),
+					dev_name(dev), host);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register irq\n");
+	/* MM1 can lose power between messages. Mask at the distributor. */
+	if (mdata->msg_irq)
+		irq_set_status_flags(mdata->msg_irq, IRQ_DISABLE_UNLAZY);
 
 	cpu_latency_qos_add_request(&mdata->qos_request, PM_QOS_DEFAULT_VALUE);
 	pm_runtime_enable(dev);

@@ -22,6 +22,7 @@
 #define MT6329_FGADC_CONTROL	0x6a
 #define MT6329_FGADC_CURRENT_H	0x78
 #define MT6329_FGADC_CURRENT_L	0x79
+#define MT6329_FGADC_LATCH	BIT(1)
 #define MT6329_FGADC_READY	BIT(2)
 
 struct mt6329_fgadc {
@@ -31,6 +32,7 @@ struct mt6329_fgadc {
 	u32 shunt_uohm;
 	u32 calibration_percent;
 	bool restore_pending;
+	bool stopped;
 	struct power_supply *battery;
 	struct iio_channel *voltage;
 	struct iio_channel *temperature;
@@ -45,21 +47,77 @@ struct mt6329_fgadc {
 	int soc_origin_uah;
 };
 
-static int mt6329_fgadc_init(struct mt6329_fgadc *adc)
+static int mt6329_fgadc_restore(struct mt6329_fgadc *adc)
 {
-	unsigned int value;
+	unsigned int control;
 	int ret;
 
-	ret = regmap_read(adc->regmap, MT6329_FGADC_CONTROL, &value);
+	if (!adc->restore_pending)
+		return 0;
+	ret = regmap_write(adc->regmap, MT6329_FGADC_CONTROL, 0x08);
 	if (ret)
 		return ret;
-	if (value)
+	ret = regmap_read_poll_timeout(adc->regmap, MT6329_FGADC_CONTROL,
+				       control, !(control & MT6329_FGADC_READY),
+				       1000, 50000);
+	if (ret)
+		return ret;
+	ret = regmap_write(adc->regmap, MT6329_FGADC_CONTROL, 0);
+	if (ret)
+		return ret;
+	ret = regmap_read(adc->regmap, MT6329_FGADC_CONTROL, &control);
+	if (ret)
+		return ret;
+	if (control)
+		return -EIO;
+	adc->restore_pending = false;
+
+	return 0;
+}
+
+static int mt6329_fgadc_init(struct mt6329_fgadc *adc)
+{
+	unsigned int control, value;
+	int ret;
+
+	ret = regmap_read(adc->regmap, MT6329_FGADC_CONTROL, &control);
+	if (ret)
+		return ret;
+	if (control && control != (MT6329_FGADC_LATCH | MT6329_FGADC_READY))
 		return -EBUSY;
 	ret = regmap_read_poll_timeout(adc->power, 0xc8, value,
 				       (value & (BIT(7) | BIT(4) | BIT(0))) ==
 				       (BIT(7) | BIT(0)), 1000, 50000);
 	if (ret)
 		return ret;
+
+	/*
+	 * The PMIC retains a completed read across a warm SoC reset.
+	 * Finish only that read, on a running converter, before touching
+	 * the clock or mode. Never reset the accumulated charge counter.
+	 */
+	if (control) {
+		ret = regmap_read(adc->regmap, MT6329_FGADC_CLOCK, &value);
+		if (ret)
+			return ret;
+		if (value & MT6329_FGADC_CLOCK_PDN)
+			return -EBUSY;
+		ret = regmap_read(adc->regmap, MT6329_FGADC_MODE, &value);
+		if (ret)
+			return ret;
+		if (value != 0x29)
+			return -EBUSY;
+		ret = regmap_read(adc->regmap, MT6329_FGADC_CONTROL, &value);
+		if (ret)
+			return ret;
+		if (value != control)
+			return -EBUSY;
+		adc->restore_pending = true;
+		ret = mt6329_fgadc_restore(adc);
+		if (ret)
+			return ret;
+	}
+
 	ret = regmap_clear_bits(adc->regmap, MT6329_FGADC_CLOCK,
 				MT6329_FGADC_CLOCK_PDN);
 	if (ret)
@@ -110,34 +168,6 @@ static int mt6329_fgadc_convert(struct mt6329_fgadc *adc, unsigned int raw,
 	return 0;
 }
 
-static int mt6329_fgadc_restore(struct mt6329_fgadc *adc)
-{
-	unsigned int control;
-	int ret;
-
-	if (!adc->restore_pending)
-		return 0;
-	ret = regmap_write(adc->regmap, MT6329_FGADC_CONTROL, 0x08);
-	if (ret)
-		return ret;
-	ret = regmap_read_poll_timeout(adc->regmap, MT6329_FGADC_CONTROL,
-				       control, !(control & MT6329_FGADC_READY),
-				       1000, 50000);
-	if (ret)
-		return ret;
-	ret = regmap_write(adc->regmap, MT6329_FGADC_CONTROL, 0);
-	if (ret)
-		return ret;
-	ret = regmap_read(adc->regmap, MT6329_FGADC_CONTROL, &control);
-	if (ret)
-		return ret;
-	if (control)
-		return -EIO;
-	adc->restore_pending = false;
-
-	return 0;
-}
-
 static int mt6329_fgadc_charge(struct mt6329_fgadc *adc, const u8 *car,
 			       int *value)
 {
@@ -165,6 +195,9 @@ static int mt6329_fgadc_sample(struct mt6329_fgadc *adc, int *value, u8 *car)
 	unsigned int control, low, high, i;
 	int ret, cleanup;
 
+	/* A queued power-supply uevent can outlive the sampler. */
+	if (adc->stopped)
+		return -ENODATA;
 	ret = mt6329_fgadc_restore(adc);
 	if (ret)
 		return ret;
@@ -190,7 +223,7 @@ static int mt6329_fgadc_sample(struct mt6329_fgadc *adc, int *value, u8 *car)
 		return -EBUSY;
 
 	adc->restore_pending = true;
-	ret = regmap_write(adc->regmap, MT6329_FGADC_CONTROL, 0x02);
+	ret = regmap_write(adc->regmap, MT6329_FGADC_CONTROL, MT6329_FGADC_LATCH);
 	if (ret)
 		goto restore;
 	ret = regmap_read_poll_timeout(adc->regmap, MT6329_FGADC_CONTROL,
@@ -345,22 +378,18 @@ discontinuity:
 	return -EAGAIN;
 }
 
-static int mt6329_battery_capacity(struct power_supply *psy,
+/* Caller holds the gauge lock through sampling and charge tracking. */
+static int mt6329_battery_estimate(struct power_supply *psy, int raw, const u8 *car,
 				   enum power_supply_property prop, int *value)
 {
 	struct power_supply_battery_info *info = psy->battery_info;
 	struct mt6329_fgadc *adc = power_supply_get_drvdata(psy);
-	int raw, current_ma, voltage, temp, resistance, seed, charge, ret;
+	int current_ma, voltage, temp, resistance, seed, charge, ret;
 	s64 ocv, estimate;
-	u8 car[4];
 	u64 now;
 
 	if (!info || info->charge_full_design_uah <= 0)
 		return -ENODATA;
-	guard(mutex)(&adc->lock);
-	ret = mt6329_fgadc_sample(adc, &raw, car);
-	if (ret)
-		return ret;
 	now = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC);
 	ret = mt6329_battery_track(adc, car, now, info->charge_full_design_uah, -1, &charge);
 	if (ret == -EAGAIN) {
@@ -407,6 +436,34 @@ static int mt6329_battery_capacity(struct power_supply *psy,
 	return 0;
 }
 
+static int mt6329_battery_capacity(struct power_supply *psy,
+				   enum power_supply_property prop, int *value)
+{
+	struct power_supply_battery_info *info = psy->battery_info;
+	struct mt6329_fgadc *adc = power_supply_get_drvdata(psy);
+	int raw, ret;
+	u8 car[4];
+
+	if (!info || info->charge_full_design_uah <= 0)
+		return -ENODATA;
+	guard(mutex)(&adc->lock);
+	ret = mt6329_fgadc_sample(adc, &raw, car);
+	if (ret)
+		return ret;
+	return mt6329_battery_estimate(psy, raw, car, prop, value);
+}
+
+static int mt6329_battery_status(struct power_supply *psy, int current_ma,
+				  union power_supply_propval *val)
+{
+	if (!current_ma)
+		return power_supply_get_property_from_supplier(psy, POWER_SUPPLY_PROP_STATUS, val);
+
+	val->intval = current_ma > 0 ? POWER_SUPPLY_STATUS_CHARGING :
+				       POWER_SUPPLY_STATUS_DISCHARGING;
+	return 0;
+}
+
 static int mt6329_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property prop,
 				       union power_supply_propval *val)
@@ -420,18 +477,24 @@ static int mt6329_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		return mt6329_battery_capacity(psy, prop, &val->intval);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		ret = iio_read_channel_processed(adc->voltage, &raw);
+	case POWER_SUPPLY_PROP_TEMP:
+		scoped_guard(mutex, &adc->lock) {
+			if (adc->stopped)
+				return -ENODATA;
+			if (prop == POWER_SUPPLY_PROP_TEMP)
+				ret = iio_read_channel_processed(adc->temperature, &raw);
+			else
+				ret = iio_read_channel_processed(adc->voltage, &raw);
+		}
 		if (ret < 0)
 			return ret;
+		if (prop == POWER_SUPPLY_PROP_TEMP) {
+			val->intval = raw / 100;
+			return 0;
+		}
 		if (raw > INT_MAX / 1000 || raw < 0)
 			return -ERANGE;
 		val->intval = raw * 1000;
-		return 0;
-	case POWER_SUPPLY_PROP_TEMP:
-		ret = iio_read_channel_processed(adc->temperature, &raw);
-		if (ret < 0)
-			return ret;
-		val->intval = raw / 100;
 		return 0;
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -452,12 +515,7 @@ static int mt6329_battery_get_property(struct power_supply *psy,
 			val->intval = current_ma * 1000;
 			return 0;
 		}
-		if (current_ma) {
-			val->intval = current_ma > 0 ? POWER_SUPPLY_STATUS_CHARGING :
-						    POWER_SUPPLY_STATUS_DISCHARGING;
-			return 0;
-		}
-		return power_supply_get_property_from_supplier(psy, prop, val);
+		return mt6329_battery_status(psy, current_ma, val);
 	default:
 		return -EINVAL;
 	}
@@ -474,25 +532,34 @@ static void mt6329_battery_work(struct work_struct *work)
 {
 	struct mt6329_fgadc *adc = container_of(to_delayed_work(work),
 						struct mt6329_fgadc, work);
-	union power_supply_propval status, charge, capacity;
-	bool changed;
-	int ret;
+	union power_supply_propval status;
+	int raw, current_ma, value, ret;
+	bool changed = false;
+	u8 car[4];
 
-	ret = mt6329_battery_get_property(adc->battery, POWER_SUPPLY_PROP_STATUS, &status);
+	/* One latch captures current and the charge counter together. */
+	scoped_guard(mutex, &adc->lock) {
+		ret = mt6329_fgadc_sample(adc, &raw, car);
+		if (!ret && !mt6329_battery_estimate(adc->battery, raw, car,
+						     POWER_SUPPLY_PROP_CAPACITY, &value)) {
+			changed = adc->capacity != value;
+			adc->capacity = value;
+		}
+	}
+	if (!ret && !mt6329_fgadc_charge(adc, car, &value)) {
+		changed |= adc->charge != value;
+		adc->charge = value;
+	}
+
+	/* Do not hold the gauge mutex while querying the charger. */
+	if (!ret)
+		ret = mt6329_fgadc_convert(adc, raw, &current_ma);
+	if (!ret)
+		ret = mt6329_battery_status(adc->battery, current_ma, &status);
 	if (ret)
 		status.intval = POWER_SUPPLY_STATUS_UNKNOWN;
-	changed = adc->status != status.intval;
+	changed |= adc->status != status.intval;
 	adc->status = status.intval;
-	ret = mt6329_battery_get_property(adc->battery, POWER_SUPPLY_PROP_CHARGE_COUNTER, &charge);
-	if (!ret) {
-		changed |= adc->charge != charge.intval;
-		adc->charge = charge.intval;
-	}
-	ret = mt6329_battery_get_property(adc->battery, POWER_SUPPLY_PROP_CAPACITY, &capacity);
-	if (!ret) {
-		changed |= adc->capacity != capacity.intval;
-		adc->capacity = capacity.intval;
-	}
 	if (changed)
 		power_supply_changed(adc->battery);
 	schedule_delayed_work(&adc->work, msecs_to_jiffies(5000));
@@ -599,24 +666,47 @@ static int mt6329_fgadc_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int mt6329_battery_suspend(struct device *dev)
+static int mt6329_fgadc_stop(struct device *dev)
 {
 	struct mt6329_fgadc *adc = dev_get_drvdata(dev);
 
 	if (adc->battery)
 		disable_delayed_work_sync(&adc->work);
-	return 0;
+
+	/* Drain direct IIO and power-supply readers as well as the poller. */
+	guard(mutex)(&adc->lock);
+	adc->stopped = true;
+	return mt6329_fgadc_restore(adc);
 }
 
 static int mt6329_battery_resume(struct device *dev)
 {
 	struct mt6329_fgadc *adc = dev_get_drvdata(dev);
 
+	scoped_guard(mutex, &adc->lock)
+		adc->stopped = false;
 	if (adc->battery) {
 		enable_delayed_work(&adc->work);
 		schedule_delayed_work(&adc->work, 0);
 	}
 	return 0;
+}
+
+static int mt6329_battery_suspend(struct device *dev)
+{
+	int ret = mt6329_fgadc_stop(dev);
+
+	if (ret)
+		mt6329_battery_resume(dev);
+	return ret;
+}
+
+static void mt6329_fgadc_shutdown(struct platform_device *pdev)
+{
+	int ret = mt6329_fgadc_stop(&pdev->dev);
+
+	if (ret)
+		dev_err(&pdev->dev, "Failed to release current latch on shutdown: %d\n", ret);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mt6329_battery_pm_ops,
@@ -630,6 +720,7 @@ MODULE_DEVICE_TABLE(of, mt6329_fgadc_of_match);
 
 static struct platform_driver mt6329_fgadc_driver = {
 	.probe = mt6329_fgadc_probe,
+	.shutdown = mt6329_fgadc_shutdown,
 	.driver = {
 		.name = "mt6329-fgadc",
 		.of_match_table = mt6329_fgadc_of_match,

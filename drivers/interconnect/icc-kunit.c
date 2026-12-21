@@ -8,6 +8,7 @@
  * topology construction, bandwidth aggregation, and path lifecycle.
  */
 
+#include <kunit/device.h>
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/interconnect-provider.h>
@@ -165,6 +166,7 @@ static struct icc_path *icc_test_create_path(struct kunit *test,
 	path->num_nodes = num;
 	for (i = 0; i < num; i++) {
 		path->reqs[i].node = nodes[i];
+		path->reqs[i].dev = nodes[i]->provider->dev;
 		hlist_add_head(&path->reqs[i].req_node, &nodes[i]->req_list);
 	}
 	path->name = "mock-path";
@@ -317,7 +319,135 @@ static struct kunit_suite icc_test_suite = {
 	.test_cases = icc_test_cases,
 };
 
-kunit_test_suite(icc_test_suite);
+/*
+ * Keep the test off the global topology. No other provider should see
+ * a constraint change or a sync state transition from this fixture.
+ */
+struct icc_test_bus {
+	struct icc_provider provider;
+	struct icc_node nodes[NODE_MAX];
+	struct icc_path *path;
+	struct icc_path *peer;
+	u32 applied_avg;
+	u32 applied_peak;
+	bool reject;
+};
+
+static int icc_test_apply(struct icc_node *src, struct icc_node *dst)
+{
+	struct icc_test_bus *bus = dst->provider->data;
+
+	if (dst == &bus->nodes[NODE_BUS]) {
+		bus->applied_avg = dst->avg_bw;
+		bus->applied_peak = dst->peak_bw;
+	}
+	if (dst == &bus->nodes[NODE_DDR] && bus->reject) {
+		bus->reject = false;
+		return -ERANGE;
+	}
+
+	return 0;
+}
+
+static int icc_test_bus_init(struct kunit *test)
+{
+	struct icc_node *nodes[3];
+	struct icc_test_bus *bus;
+	int i;
+
+	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bus);
+	test->priv = bus;
+	bus->provider.dev = kunit_device_register(test, "icc-test-bus");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, bus->provider.dev);
+	bus->provider.data = bus;
+	bus->provider.aggregate = icc_std_aggregate;
+	bus->provider.set = icc_test_apply;
+	for (i = 0; i < NODE_MAX; i++) {
+		bus->nodes[i].provider = &bus->provider;
+		bus->nodes[i].name = test_topology[i].name;
+	}
+
+	nodes[0] = &bus->nodes[NODE_CPU];
+	nodes[1] = &bus->nodes[NODE_BUS];
+	nodes[2] = &bus->nodes[NODE_DDR];
+	bus->path = icc_test_create_path(test, nodes, ARRAY_SIZE(nodes));
+	nodes[0] = &bus->nodes[NODE_GPU];
+	bus->peer = icc_test_create_path(test, nodes, ARRAY_SIZE(nodes));
+
+	KUNIT_ASSERT_EQ(test, icc_enable(bus->peer), 0);
+	KUNIT_ASSERT_EQ(test, icc_set_bw(bus->peer, 10, 20), 0);
+	KUNIT_ASSERT_EQ(test, icc_disable(bus->path), 0);
+	KUNIT_ASSERT_EQ(test, icc_set_bw(bus->path, 40, 90), 0);
+
+	return 0;
+}
+
+static void icc_test_bus_check(struct kunit *test, u32 avg, u32 peak)
+{
+	struct icc_test_bus *bus = test->priv;
+
+	KUNIT_EXPECT_FALSE(test, bus->reject);
+	KUNIT_EXPECT_EQ(test, bus->applied_avg, avg);
+	KUNIT_EXPECT_EQ(test, bus->applied_peak, peak);
+	KUNIT_EXPECT_EQ(test, bus->nodes[NODE_DDR].avg_bw, avg);
+	KUNIT_EXPECT_EQ(test, bus->nodes[NODE_DDR].peak_bw, peak);
+}
+
+static void icc_test_failed_enable(struct kunit *test)
+{
+	struct icc_test_bus *bus = test->priv;
+
+	bus->reject = true;
+	KUNIT_EXPECT_EQ(test, icc_enable(bus->path), -ERANGE);
+	icc_test_bus_check(test, 10, 20);
+	KUNIT_ASSERT_EQ(test, icc_set_bw(bus->peer, 12, 24), 0);
+	icc_test_bus_check(test, 12, 24);
+	KUNIT_ASSERT_EQ(test, icc_enable(bus->path), 0);
+	icc_test_bus_check(test, 52, 90);
+}
+
+static void icc_test_failed_disable(struct kunit *test)
+{
+	struct icc_test_bus *bus = test->priv;
+
+	KUNIT_ASSERT_EQ(test, icc_enable(bus->path), 0);
+	bus->reject = true;
+	KUNIT_EXPECT_EQ(test, icc_disable(bus->path), -ERANGE);
+	icc_test_bus_check(test, 50, 90);
+	KUNIT_ASSERT_EQ(test, icc_set_bw(bus->peer, 12, 24), 0);
+	icc_test_bus_check(test, 52, 90);
+	KUNIT_ASSERT_EQ(test, icc_disable(bus->path), 0);
+	icc_test_bus_check(test, 12, 24);
+}
+
+static void icc_test_failed_update(struct kunit *test)
+{
+	struct icc_test_bus *bus = test->priv;
+
+	KUNIT_ASSERT_EQ(test, icc_enable(bus->path), 0);
+	bus->reject = true;
+	KUNIT_EXPECT_EQ(test, icc_set_bw(bus->path, 130, 180), -ERANGE);
+	icc_test_bus_check(test, 50, 90);
+	KUNIT_ASSERT_EQ(test, icc_disable(bus->path), 0);
+	KUNIT_ASSERT_EQ(test, icc_enable(bus->path), 0);
+	icc_test_bus_check(test, 50, 90);
+}
+
+static struct kunit_case icc_test_rollback_cases[] = {
+	KUNIT_CASE(icc_test_failed_enable),
+	KUNIT_CASE(icc_test_failed_disable),
+	KUNIT_CASE(icc_test_failed_update),
+	{}
+};
+
+static struct kunit_suite icc_test_rollback_suite = {
+	.name = "interconnect-rollback",
+	.init = icc_test_bus_init,
+	.test_cases = icc_test_rollback_cases,
+};
+
+kunit_test_suites(&icc_test_suite, &icc_test_rollback_suite);
 
 MODULE_AUTHOR("Kuan-Wei Chiu <visitorckw@gmail.com>");
 MODULE_DESCRIPTION("KUnit tests for the Interconnect framework");

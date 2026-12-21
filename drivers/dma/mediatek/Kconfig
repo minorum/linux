@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+config MTK_MT8377_GDMA_KUNIT_TEST
+	bool "Measure the MT8377 general DMA clock using guarded RAM copies"
+	depends on ARCH_MEDIATEK && OF && ARM && MTK_UART_APDMA=y
+	depends on KUNIT=y && KUNIT_DEBUGFS && !KUNIT_AUTORUN_ENABLED
+	help
+	  Measure the per-channel read delay on an otherwise unused copy
+	  engine. Requires a separate test resource and a manual KUnit run.
+	  Only the test's own coherent buffers can be used for DMA. A failed
+	  transfer leaves the clock and backing held. If unsure, say N.
+
 config MTK_HSDMA
 	tristate "MediaTek High-Speed DMA controller support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

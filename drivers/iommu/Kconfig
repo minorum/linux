@@ -158,6 +158,11 @@ config IOMMU_DMA
 	select NEED_SG_DMA_LENGTH
 	select NEED_SG_DMA_FLAGS if SWIOTLB
 
+# Non-coherent atomic allocations need a pre-mapped pool.  ARM has
+# its own pool even when direct mappings use arch_dma_alloc().
+config IOMMU_DMA_USE_POOL
+	def_bool IOMMU_DMA && (DMA_DIRECT_REMAP || (ARM && MMU))
+
 # Shared Virtual Addressing
 config IOMMU_SVA
 	select IOMMU_MM_DATA
@@ -322,6 +327,55 @@ config S390_IOMMU
 	select IOMMU_API
 	help
 	  Support for the IOMMU API for s390 PCI devices.
+
+config MTK_IOMMU_MT8377
+	bool "MediaTek MT8377 per-arbiter M4U"
+	depends on (ARCH_MEDIATEK && ARM) || COMPILE_TEST
+	depends on OF && PM
+	default y if COMMON_CLK_MT8377_MMSYS
+	select IOMMU_API
+	select MEMORY
+	select MTK_SMI
+	help
+	  Manage the M4U blocks in the four MT8377 SMI local arbiters.
+	  Checks physical DMA routing, groups clients by translation context
+	  and handles faults. Without MT8377 DMA API mappings, the default
+	  domain preserves physical routing.
+	  Clients which stop DMA before handoff may attach a populated
+	  paging domain with 4 KiB translations in a 1 GiB aperture. The
+	  hardware cannot provide per-page read/write isolation.
+
+config MTK_IOMMU_MT8377_DMA
+	bool "DMA API mappings for the MT8377 M4U"
+	depends on MTK_IOMMU_MT8377 && ARM && MMU && !ARM_DMA_USE_IOMMU
+	select IOMMU_DMA
+	help
+	  Use the common DMA IOVA allocator with one DMA domain per local
+	  arbiter. The legacy ARM mapping backend does not account for the
+	  restricted aperture or multi-device groups. Clients must stop
+	  inherited DMA before mapping. Finish deferred attachment in probe
+	  before allowing concurrent or atomic DMA mappings.
+
+config MTK_IOMMU_MT8377_SELFTEST
+	bool "Test MT8377 M4U TLBs and page tables at probe"
+	depends on MTK_IOMMU_MT8377 && DEBUG_KERNEL
+	help
+	  Exercise manual main TLB insertion and individual and full
+	  invalidation on each unconfigured M4U. Check mapping, conflict,
+	  address translation, bounds and unmap on an unpublished table.
+	  No translation port is enabled. For hardware qualification only.
+
+	  If unsure, say N here.
+
+config MTK_IOMMU_MT8377_KUNIT_TEST
+	bool "MT8377 DMA API hardware tests"
+	depends on MTK_IOMMU_MT8377_DMA && MTK_IOMMU_MT8377_SELFTEST
+	depends on KUNIT=y && KUNIT_DEBUGFS && !KUNIT_AUTORUN_ENABLED
+	help
+	  Manually check the ARM atomic pool, contiguous allocation and
+	  streaming DMA against an attached but suspended DPI translation
+	  context. Use only in an isolated test with the display disabled.
+	  If unsure, say N here.
 
 config MTK_IOMMU
 	tristate "MediaTek IOMMU Support"

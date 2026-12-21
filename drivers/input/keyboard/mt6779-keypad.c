@@ -57,8 +57,9 @@ static irqreturn_t mt6779_keypad_irq_handler(int irq, void *dev_id)
 	unsigned int row_shift = get_count_order(keypad->n_cols);
 	bool pressed;
 
-	regmap_bulk_read(keypad->regmap, MTK_KPD_MEM,
-			 new_state, MTK_KPD_NUM_MEMS);
+	if (regmap_bulk_read(keypad->regmap, MTK_KPD_MEM,
+			     new_state, MTK_KPD_NUM_MEMS))
+		return IRQ_HANDLED;
 
 	bitmap_xor(change, new_state, keypad->keymap_state, MTK_KPD_NUM_BITS);
 
@@ -113,6 +114,7 @@ static void mt6779_keypad_calc_row_col_double(unsigned int key,
 
 static int mt6779_keypad_pdrv_probe(struct platform_device *pdev)
 {
+	bool fixed = device_is_compatible(&pdev->dev, "mediatek,mt8377-keypad");
 	struct mt6779_keypad *keypad;
 	void __iomem *base;
 	int irq;
@@ -170,6 +172,10 @@ static int mt6779_keypad_pdrv_probe(struct platform_device *pdev)
 				     &keys_per_group))
 		keys_per_group = 1;
 
+	/* MT8377 scans a fixed 8x8 matrix with one extra slot per row. */
+	if (fixed && (keypad->n_rows > 8 || keypad->n_cols > 8 || keys_per_group != 1))
+		return -EINVAL;
+
 	switch (keys_per_group) {
 	case 1:
 		keypad->calc_row_col = mt6779_keypad_calc_row_col_single;
@@ -202,18 +208,23 @@ static int mt6779_keypad_pdrv_probe(struct platform_device *pdev)
 	if (IS_ERR(keypad->clk))
 		return PTR_ERR(keypad->clk);
 
-	regmap_write(keypad->regmap, MTK_KPD_DEBOUNCE,
-		     (debounce * (1 << 5)) & MTK_KPD_DEBOUNCE_MASK);
+	error = regmap_update_bits(keypad->regmap, MTK_KPD_DEBOUNCE,
+				   MTK_KPD_DEBOUNCE_MASK, debounce << 5);
+	if (error)
+		return error;
 
-	if (keys_per_group == 2)
-		regmap_update_bits(keypad->regmap, MTK_KPD_SEL,
-				   MTK_KPD_SEL_DOUBLE_KP_MODE,
-				   MTK_KPD_SEL_DOUBLE_KP_MODE);
+	/* The original controller ends at KP_DEBOUNCE and has no KP_SEL. */
+	if (!fixed) {
+		if (keys_per_group == 2)
+			regmap_update_bits(keypad->regmap, MTK_KPD_SEL,
+					   MTK_KPD_SEL_DOUBLE_KP_MODE,
+					   MTK_KPD_SEL_DOUBLE_KP_MODE);
 
-	regmap_update_bits(keypad->regmap, MTK_KPD_SEL, MTK_KPD_SEL_ROW,
-			   MTK_KPD_SEL_ROWMASK(keypad->n_rows));
-	regmap_update_bits(keypad->regmap, MTK_KPD_SEL, MTK_KPD_SEL_COL,
-			   MTK_KPD_SEL_COLMASK(keypad->n_cols));
+		regmap_update_bits(keypad->regmap, MTK_KPD_SEL, MTK_KPD_SEL_ROW,
+				   MTK_KPD_SEL_ROWMASK(keypad->n_rows));
+		regmap_update_bits(keypad->regmap, MTK_KPD_SEL, MTK_KPD_SEL_COL,
+				   MTK_KPD_SEL_COLMASK(keypad->n_cols));
+	}
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -244,6 +255,7 @@ static int mt6779_keypad_pdrv_probe(struct platform_device *pdev)
 
 static const struct of_device_id mt6779_keypad_of_match[] = {
 	{ .compatible = "mediatek,mt6779-keypad" },
+	{ .compatible = "mediatek,mt8377-keypad" },
 	{ .compatible = "mediatek,mt6873-keypad" },
 	{ /* sentinel */ }
 };

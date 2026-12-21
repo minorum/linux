@@ -13,7 +13,9 @@ description:
   The RTC controls the PMIC PWRBB signal through its BBPU register.
   Its protected 16-bit registers are accessed over MMIO with a four-byte
   stride. This node owns the RTC register block for the calendar,
-  alarm, system power-off and the optional 32.768 kHz output clock.
+  alarm, system power-off and two 32.768 kHz outputs. The GPIO output
+  supplies external chips. A separate low-noise buffer feeds the
+  analog clock block.
 
 properties:
   compatible:
@@ -29,7 +31,11 @@ properties:
     description: RTC alarm interrupt.
 
   '#clock-cells':
-    const: 0
+    description: |
+      Older trees use zero cells for the GPIO output alone. A one-cell
+      specifier selects the GPIO or analog output using the clock IDs
+      in dt-bindings/clock/mediatek,mt8377-clk.h.
+    enum: [0, 1]
 
 required:
   - compatible
@@ -39,7 +45,7 @@ additionalProperties: false
 
 examples:
   - |
-    power-controller@c1003000 {
+    rtc@c1003000 {
         compatible = "mediatek,mt8377-pwrc";
         reg = <0xc1003000 0x7c>;
         #clock-cells = <0>;

@@ -2669,6 +2669,15 @@ config TEST_VMALLOC
 
 	  If unsure, say N.
 
+config WORKQUEUE_KUNIT_TEST
+	bool "Test unbound workqueue thaw" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && FREEZER
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise workqueue forward progress after cancelling the last
+	  inactive work item on a frozen unbound queue. The test only
+	  changes the concurrency limits of its own private queue.
+
 config TEST_WORKQUEUE
 	tristate "Test module for stress/performance analysis of workqueue"
 	depends on m

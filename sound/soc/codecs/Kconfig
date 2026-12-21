@@ -172,6 +172,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_MC13783
 	imply SND_SOC_ML26124
 	imply SND_SOC_MT6351
+	imply SND_SOC_MT6329
 	imply SND_SOC_MT6357
 	imply SND_SOC_MT6358
 	imply SND_SOC_MT6359
@@ -2953,6 +2954,13 @@ config SND_SOC_ML26124
 
 config SND_SOC_MT6351
 	tristate "MediaTek MT6351 Codec"
+
+config SND_SOC_MT6329
+	tristate "MediaTek MT6329 speaker amplifier"
+	depends on MFD_MT6329
+	help
+	  Enable the two integrated Class D speaker outputs and their
+	  overcurrent monitoring on the MT6329 PMIC.
 
 config SND_SOC_MT6357
 	tristate "MediaTek MT6357 Codec"

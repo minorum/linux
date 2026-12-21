@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
@@ -17,15 +18,69 @@ static inline struct mtk_clk_rst_data *to_mtk_clk_rst_data(struct reset_controll
 	return container_of(rcdev, struct mtk_clk_rst_data, rcdev);
 }
 
+/* A local reset must not power up a domain or outlive its clock user. */
+static int mtk_reset_power_get(struct mtk_clk_rst_data *data)
+{
+	int ret;
+
+	if (!data->desc->need_runtime_pm)
+		return 0;
+
+	ret = pm_runtime_get_if_in_use(data->rcdev.dev);
+	return ret > 0 ? 0 : ret ?: -EHOSTDOWN;
+}
+
+static void mtk_reset_power_put(struct mtk_clk_rst_data *data)
+{
+	if (data->desc->need_runtime_pm)
+		pm_runtime_put(data->rcdev.dev);
+}
+
+static int mtk_reset_status(struct reset_controller_dev *rcdev, unsigned long id)
+{
+	struct mtk_clk_rst_data *data = to_mtk_clk_rst_data(rcdev);
+	const struct mtk_clk_rst_desc *desc = data->desc;
+	const u16 *offsets = desc->rst_status_ofs ?: desc->rst_bank_ofs;
+	unsigned int val;
+	int ret;
+
+	ret = mtk_reset_power_get(data);
+	if (ret)
+		return ret;
+	ret = regmap_read(data->regmap, offsets[id / RST_NR_PER_BANK], &val);
+	mtk_reset_power_put(data);
+	if (ret)
+		return ret;
+
+	return !!(val & BIT(id % RST_NR_PER_BANK));
+}
+
 static int mtk_reset_update(struct reset_controller_dev *rcdev,
 			    unsigned long id, bool deassert)
 {
 	struct mtk_clk_rst_data *data = to_mtk_clk_rst_data(rcdev);
-	unsigned int val = deassert ? 0 : ~0;
+	const struct mtk_clk_rst_desc *desc = data->desc;
+	unsigned int bank = id / RST_NR_PER_BANK;
+	unsigned int offset = desc->rst_bank_ofs[bank];
+	unsigned int mask = BIT(id % RST_NR_PER_BANK), val;
+	int ret;
 
-	return regmap_update_bits(data->regmap,
-				  data->desc->rst_bank_ofs[id / RST_NR_PER_BANK],
-				  BIT(id % RST_NR_PER_BANK), val);
+	ret = mtk_reset_power_get(data);
+	if (ret)
+		return ret;
+
+	if (desc->version == MTK_RST_SIMPLE)
+		ret = regmap_update_bits(data->regmap, offset, mask, deassert ? 0 : mask);
+	else
+		ret = regmap_write(data->regmap, offset + (deassert ? 4 : 0), mask);
+	if (!ret && desc->rst_status_ofs) {
+		ret = regmap_read(data->regmap, desc->rst_status_ofs[bank], &val);
+		if (!ret && !!(val & mask) == deassert)
+			ret = -EIO;
+	}
+
+	mtk_reset_power_put(data);
+	return ret;
 }
 
 static int mtk_reset_assert(struct reset_controller_dev *rcdev,
@@ -51,51 +106,17 @@ static int mtk_reset(struct reset_controller_dev *rcdev, unsigned long id)
 	return mtk_reset_deassert(rcdev, id);
 }
 
-static int mtk_reset_update_set_clr(struct reset_controller_dev *rcdev,
-				    unsigned long id, bool deassert)
-{
-	struct mtk_clk_rst_data *data = to_mtk_clk_rst_data(rcdev);
-	unsigned int deassert_ofs = deassert ? 0x4 : 0;
-
-	return regmap_write(data->regmap,
-			    data->desc->rst_bank_ofs[id / RST_NR_PER_BANK] +
-			    deassert_ofs,
-			    BIT(id % RST_NR_PER_BANK));
-}
-
-static int mtk_reset_assert_set_clr(struct reset_controller_dev *rcdev,
-				    unsigned long id)
-{
-	return mtk_reset_update_set_clr(rcdev, id, false);
-}
-
-static int mtk_reset_deassert_set_clr(struct reset_controller_dev *rcdev,
-				      unsigned long id)
-{
-	return mtk_reset_update_set_clr(rcdev, id, true);
-}
-
-static int mtk_reset_set_clr(struct reset_controller_dev *rcdev,
-			     unsigned long id)
-{
-	int ret;
-
-	ret = mtk_reset_assert_set_clr(rcdev, id);
-	if (ret)
-		return ret;
-	return mtk_reset_deassert_set_clr(rcdev, id);
-}
-
 static const struct reset_control_ops mtk_reset_ops = {
 	.assert = mtk_reset_assert,
 	.deassert = mtk_reset_deassert,
 	.reset = mtk_reset,
+	.status = mtk_reset_status,
 };
 
-static const struct reset_control_ops mtk_reset_ops_set_clr = {
-	.assert = mtk_reset_assert_set_clr,
-	.deassert = mtk_reset_deassert_set_clr,
-	.reset = mtk_reset_set_clr,
+static const struct reset_control_ops mtk_reset_ops_no_status = {
+	.assert = mtk_reset_assert,
+	.deassert = mtk_reset_deassert,
+	.reset = mtk_reset,
 };
 
 static int reset_xlate(struct reset_controller_dev *rcdev,
@@ -129,7 +150,7 @@ int mtk_register_reset_controller_with_dev(struct device *dev,
 		rcops = &mtk_reset_ops;
 		break;
 	case MTK_RST_SET_CLR:
-		rcops = &mtk_reset_ops_set_clr;
+		rcops = desc->rst_status_ofs ? &mtk_reset_ops : &mtk_reset_ops_no_status;
 		break;
 	default:
 		dev_err(dev, "Unknown reset version %d\n", desc->version);
@@ -172,3 +193,7 @@ int mtk_register_reset_controller_with_dev(struct device *dev,
 EXPORT_SYMBOL_GPL(mtk_register_reset_controller_with_dev);
 
 MODULE_LICENSE("GPL");
+
+#ifdef CONFIG_COMMON_CLK_MEDIATEK_RESET_KUNIT_TEST
+#include "reset-test.c"
+#endif

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <dt-bindings/clock/mediatek,mt8377-clk.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/pinctrl/mt8377-pinfunc.h>
 
 &pio {
@@ -46,7 +48,7 @@
 		enable-gpios = <&pio 183 GPIO_ACTIVE_HIGH>;
 		power-gpios = <&pio 185 GPIO_ACTIVE_HIGH>,
 			      <&pio 149 GPIO_ACTIVE_HIGH>;
-		clocks = <&rtc_clock>;
+		clocks = <&rtc_clock CLK_MT8377_RTC_GPIO>;
 		clock-names = "rtc";
 		mediatek,antenna-mode = <1>;
 		pinctrl-names = "default", "active";
@@ -59,8 +61,16 @@
 &wifi_mmc {
 	compatible = "mediatek,mt8377-mmc";
 	reg = <0xc1240000 0x1000>;
+	interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_LOW>;
+	cap-sdio-irq;
+	cap-power-off-card;
+	assigned-clocks = <&pericfg CLK_MT8377_MSDC3_SEL>;
+	assigned-clock-parents = <&clk26m>;
 	clocks = <&pericfg CLK_MT8377_MSDC3>;
 	clock-names = "source";
+	resets = <&pericfg MT8377_PERI_RST_MSDC3>;
+	interconnects = <&emi MT8377_MASTER_PERI &emi MT8377_DRAM>;
+	interconnect-names = "dma";
 	bus-width = <4>;
 	max-frequency = <26000000>;
 	non-removable;

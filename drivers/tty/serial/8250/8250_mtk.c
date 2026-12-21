@@ -6,7 +6,9 @@
  * Author: Matthias Brugger <matthias.bgg@gmail.com>
  */
 #include <linux/clk.h>
+#include <linux/devm-helpers.h>
 #include <linux/err.h>
+#include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -14,7 +16,9 @@
 #include <linux/of_platform.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/serial_8250.h>
 #include <linux/serial_reg.h>
 #include <linux/console.h>
@@ -77,8 +81,13 @@ struct mtk8250_data {
 	struct uart_8250_dma	*dma;
 #ifdef CONFIG_SERIAL_8250_DMA
 	enum dma_rx_status	rx_status;
+	struct device		*dev;
+	struct icc_path		*dma_path;
+	struct work_struct	bw_work;
+	u32			dma_peak;
 #endif
 	int			rx_wakeup_irq;
+	bool			force_suspended;
 };
 
 /* flow control mode */
@@ -89,6 +98,31 @@ enum {
 };
 
 #ifdef CONFIG_SERIAL_8250_DMA
+static void mtk8250_dma_bw_work(struct work_struct *work)
+{
+	struct mtk8250_data *data = container_of(work, struct mtk8250_data, bw_work);
+	int ret;
+
+	ret = icc_set_bw(data->dma_path, 0, READ_ONCE(data->dma_peak));
+	if (ret)
+		dev_warn_ratelimited(data->dev, "failed to update DMA bandwidth: %d\n", ret);
+}
+
+static void mtk8250_dma_bw(struct uart_8250_port *up, unsigned int baud, unsigned int cflag)
+{
+	struct mtk8250_data *data = up->port.private_data;
+	u32 peak;
+
+	if (!data->dma_path || !up->dma)
+		return;
+
+	/* One DMA byte per frame in each direction, in decimal kB/s. */
+	peak = DIV_ROUND_UP_ULL(2ULL * baud, 1000 * tty_get_frame_size(cflag));
+	WRITE_ONCE(data->dma_peak, peak);
+	/* set_termios() cannot sleep. ICC can take a mutex. */
+	schedule_work(&data->bw_work);
+}
+
 static void mtk8250_rx_dma(struct uart_8250_port *up);
 
 static void mtk8250_dma_rx_complete(void *param)
@@ -100,12 +134,10 @@ static void mtk8250_dma_rx_complete(void *param)
 	struct dma_tx_state state;
 	int copied, total, cnt;
 	unsigned char *ptr;
-	unsigned long flags;
 
-	if (data->rx_status == DMA_RX_SHUTDOWN)
+	guard(uart_port_lock_irqsave)(&up->port);
+	if (data->rx_status != DMA_RX_RUNNING || dma->shutdown)
 		return;
-
-	uart_port_lock_irqsave(&up->port, &flags);
 
 	dmaengine_tx_status(dma->rxchan, dma->rx_cookie, &state);
 	total = dma->rx_size - state.residue;
@@ -130,8 +162,6 @@ static void mtk8250_dma_rx_complete(void *param)
 	tty_flip_buffer_push(tty_port);
 
 	mtk8250_rx_dma(up);
-
-	uart_port_unlock_irqrestore(&up->port, flags);
 }
 
 static void mtk8250_rx_dma(struct uart_8250_port *up)
@@ -220,6 +250,9 @@ static int mtk8250_startup(struct uart_port *port)
 	struct uart_8250_port *up = up_to_u8250p(port);
 	struct mtk8250_data *data = port->private_data;
 
+	if (serial8250_dma_failed(data->dma))
+		return -EIO;
+
 	/* disable DMA for console */
 	up->dma = uart_console(port) ? NULL : data->dma;
 
@@ -241,6 +274,9 @@ static void mtk8250_shutdown(struct uart_port *port)
 
 #ifdef CONFIG_SERIAL_8250_DMA
 	if (up->dma) {
+		guard(uart_port_lock_irqsave)(port);
+
+		up->dma->shutdown = true;
 		data->rx_status = DMA_RX_SHUTDOWN;
 		serial_out(up, MTK_UART_DMA_EN, 0);
 	}
@@ -248,6 +284,13 @@ static void mtk8250_shutdown(struct uart_port *port)
 
 	serial8250_do_shutdown(port);
 
+#ifdef CONFIG_SERIAL_8250_DMA
+	if (data->dma_path) {
+		cancel_work_sync(&data->bw_work);
+		if (!serial8250_dma_failed(data->dma) && icc_set_bw(data->dma_path, 0, 0))
+			dev_warn_ratelimited(port->dev, "failed to drop DMA bandwidth\n");
+	}
+#endif
 	if (irq >= 0)
 		serial8250_do_set_mctrl(&up->port, TIOCM_RTS);
 }
@@ -347,12 +390,10 @@ mtk8250_set_termios(struct uart_port *port, struct ktermios *termios,
 
 #ifdef CONFIG_SERIAL_8250_DMA
 	if (up->dma) {
-		if (uart_console(port)) {
-			devm_kfree(up->port.dev, up->dma);
+		if (uart_console(port))
 			up->dma = NULL;
-		} else {
+		else
 			mtk8250_dma_enable(up);
-		}
 	}
 #endif
 
@@ -449,6 +490,10 @@ mtk8250_set_termios(struct uart_port *port, struct ktermios *termios,
 		up->port.cons->cflag = termios->c_cflag;
 
 	uart_port_unlock_irqrestore(port, flags);
+
+#ifdef CONFIG_SERIAL_8250_DMA
+	mtk8250_dma_bw(up, baud, termios->c_cflag);
+#endif
 	/* Don't rewrite B0 */
 	if (tty_termios_baud_rate(termios))
 		tty_termios_encode_baud_rate(termios, baud, baud);
@@ -458,10 +503,21 @@ static int __maybe_unused mtk8250_runtime_suspend(struct device *dev)
 {
 	struct mtk8250_data *data = dev_get_drvdata(dev);
 	struct uart_8250_port *up = data->uport;
+	unsigned int status;
+	int ret;
 
-	/* wait until UART in idle status */
-	while
-		(serial_in(up, MTK_UART_DEBUG0));
+	if (serial8250_dma_failed(data->dma))
+		return -EBUSY;
+
+	/* Leave both clocks running when the transmitter fails to drain. */
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt8377-uart"))
+		ret = read_poll_timeout(serial_in, status, status & UART_LSR_TEMT,
+					10, 30000, false, up, UART_LSR);
+	else
+		ret = read_poll_timeout(serial_in, status, !status, 10, 30000,
+					false, up, MTK_UART_DEBUG0);
+	if (ret)
+		return -EBUSY;
 
 	clk_disable_unprepare(data->uart_clk);
 	clk_disable_unprepare(data->bus_clk);
@@ -472,11 +528,16 @@ static int __maybe_unused mtk8250_runtime_suspend(struct device *dev)
 static int __maybe_unused mtk8250_runtime_resume(struct device *dev)
 {
 	struct mtk8250_data *data = dev_get_drvdata(dev);
+	int ret;
 
-	clk_prepare_enable(data->bus_clk);
-	clk_prepare_enable(data->uart_clk);
+	ret = clk_prepare_enable(data->bus_clk);
+	if (ret)
+		return ret;
+	ret = clk_prepare_enable(data->uart_clk);
+	if (ret)
+		clk_disable_unprepare(data->bus_clk);
 
-	return 0;
+	return ret;
 }
 
 static void
@@ -528,6 +589,20 @@ static int mtk8250_probe_of(struct platform_device *pdev, struct uart_port *p,
 #ifdef CONFIG_SERIAL_8250_DMA
 	dmacnt = of_property_count_strings(pdev->dev.of_node, "dma-names");
 	if (dmacnt == 2) {
+		int ret;
+
+		data->dev = &pdev->dev;
+		data->dma_path = devm_of_icc_get(data->dev, "dma");
+		if (IS_ERR(data->dma_path))
+			return dev_err_probe(data->dev, PTR_ERR(data->dma_path),
+					     "failed to get DMA interconnect\n");
+		if (data->dma_path) {
+			ret = devm_work_autocancel(data->dev, &data->bw_work,
+						   mtk8250_dma_bw_work);
+			if (ret)
+				return ret;
+		}
+
 		data->dma = devm_kzalloc_obj(&pdev->dev, *data->dma);
 		if (!data->dma)
 			return -ENOMEM;
@@ -546,6 +621,7 @@ static int mtk8250_probe(struct platform_device *pdev)
 {
 	struct uart_8250_port uart = {};
 	struct mtk8250_data *data;
+	struct reset_control *rst;
 	struct resource *regs;
 	int irq, err, line;
 	struct fwnode_handle *fwnode = dev_fwnode(&pdev->dev);
@@ -578,6 +654,15 @@ static int mtk8250_probe(struct platform_device *pdev)
 	} else if (!fwnode) {
 		return -ENODEV;
 	}
+
+	/* Keep the line released on teardown, including a console handoff. */
+	rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
+	if (IS_ERR(rst))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rst), "failed to get UART reset\n");
+
+	err = reset_control_deassert(rst);
+	if (err)
+		return dev_err_probe(&pdev->dev, err, "failed to release UART reset\n");
 
 	spin_lock_init(&uart.port.lock);
 	uart.port.mapbase = regs->start;
@@ -661,6 +746,16 @@ static int __maybe_unused mtk8250_suspend(struct device *dev)
 			serial8250_resume_port(data->uport);
 			return err;
 		}
+	} else if (data->uport->port.suspended &&
+		   !device_wakeup_path(dev)) {
+		/* A serdev child can keep runtime PM active after shutdown. */
+		err = pm_runtime_force_suspend(dev);
+		if (err) {
+			pinctrl_pm_select_default_state(dev);
+			serial8250_resume_port(data->uport);
+			return err;
+		}
+		data->force_suspended = true;
 	}
 
 	return 0;
@@ -670,7 +765,14 @@ static int __maybe_unused mtk8250_resume(struct device *dev)
 {
 	struct mtk8250_data *data = dev_get_drvdata(dev);
 	int irq = data->rx_wakeup_irq;
+	int ret;
 
+	if (data->force_suspended) {
+		data->force_suspended = false;
+		ret = pm_runtime_force_resume(dev);
+		if (ret)
+			return ret;
+	}
 	if (irq >= 0)
 		disable_irq_wake(irq);
 	pinctrl_pm_select_default_state(dev);

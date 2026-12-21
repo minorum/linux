@@ -19,13 +19,44 @@ properties:
         deprecated: true
 
   reg:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: SGX531 core registers
+      - description: Graphics data cache and AXI wrapper registers
+
+  reg-names:
+    items:
+      - const: core
+      - const: gdc
 
   interrupts:
     maxItems: 1
 
   clocks:
+    minItems: 1
+    items:
+      - description: GPU core clock
+      - description: Full-speed shared graphics cache clock
+      - description: Half-speed shared graphics cache clock
+
+  clock-names:
+    items:
+      - const: core
+      - const: gdc
+      - const: gdc-half
+
+  mediatek,larb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SMI arbiter supplying the memory path
+
+  resets:
+    description: MMSYS2 graphics engine reset
     maxItems: 1
+
+  operating-points-v2: true
+
+  '#cooling-cells':
+    const: 2
 
   power-domains:
     maxItems: 1
@@ -37,6 +68,31 @@ required:
   - clocks
   - power-domains
 
+allOf:
+  - if:
+      properties:
+        reg:
+          minItems: 2
+    then:
+      required:
+        - reg-names
+    else:
+      properties:
+        reg-names: false
+  - if:
+      required:
+        - clock-names
+    then:
+      properties:
+        clocks:
+          minItems: 3
+        reg:
+          minItems: 2
+    else:
+      properties:
+        clocks:
+          maxItems: 1
+
 additionalProperties: false
 
 examples:
@@ -44,11 +100,19 @@ examples:
     #include <dt-bindings/interrupt-controller/arm-gic.h>
     #include <dt-bindings/interrupt-controller/irq.h>
 
+    #include <dt-bindings/clock/mediatek,mt8377-mmsys.h>
+    #include <dt-bindings/power/mediatek,mt8377-power.h>
+
     gpu@c2060000 {
         compatible = "mediatek,mt8377-gpu", "img,powervr-sgx531";
-        reg = <0xc2060000 0x10000>;
+        reg = <0xc2060000 0x10000>, <0xc20c4000 0x1000>;
+        reg-names = "core", "gdc";
         interrupt-parent = <&sysirq>;
         interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
-        clocks = <&mmsys2>;
-        power-domains = <&mm2>;
+        clocks = <&mmsys2 CLK_MT8377_MM2_GPU>,
+                 <&mmsys2 CLK_MT8377_MM2_GDC>,
+                 <&mmsys2 CLK_MT8377_MM2_GDC_HALF>;
+        clock-names = "core", "gdc", "gdc-half";
+        mediatek,larb = <&larb3>;
+        power-domains = <&sc MT8377_POWER_DOMAIN_MM2>;
     };

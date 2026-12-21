@@ -17,7 +17,9 @@ properties:
   reg:
     maxItems: 1
   clocks:
-    maxItems: 2
+    items:
+      - description: 48 MHz USBPLL output. Older boards specify the 624 MHz parent.
+      - description: USB bus clock at 61.44 MHz
   clock-names:
     items:
       - const: upll
@@ -46,7 +48,7 @@ examples:
     phy@c1260800 {
         compatible = "mediatek,mt8377-usb-phy";
         reg = <0xc1260800 0x800>;
-        clocks = <&upll>, <&usb_clk>;
+        clocks = <&upll48>, <&usb_clk>;
         clock-names = "upll", "bus";
         vusb33-supply = <&vusb>;
         #phy-cells = <0>;

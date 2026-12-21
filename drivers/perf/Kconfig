@@ -18,6 +18,17 @@ config BCM5301X_AXI_PMU
 
 	  If compiled as a module, it will be called bcm5301x_axi_pmu.
 
+config MTK_MT8377_BUS_PMU
+	def_bool INTERCONNECT_MTK_MT8377 || MTK_IOMMU_MT8377 || (MTK_SMI && COMMON_CLK_MT8377_MMSYS)
+
+config MTK_MT8377_BUS_PMU_KUNIT_TEST
+	bool "KUnit checks for MT8377 SMI, EMI and M4U counters" if !KUNIT_ALL_TESTS
+	depends on MTK_MT8377_BUS_PMU && ARM && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check port and direction filters, concurrent EMI selectors, event
+	  scaling and saturation decisions using private register images.
+
 config ARM_CCI_PMU
 	tristate "ARM CCI PMU driver"
 	depends on (ARM && CPU_V7) || ARM64

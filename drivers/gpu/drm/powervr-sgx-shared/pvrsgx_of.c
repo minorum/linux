@@ -23,8 +23,12 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/property.h>
 #include <linux/sizes.h>
+#include <soc/mediatek/smi.h>
+
+#include "../powervr-sgx-devfreq.h"
 
 #include "pvrsgx_ccb.h"
 #include "pvrsgx_device.h"
@@ -304,8 +308,8 @@ void pvrsgx_sgx531_mfg_phase(struct device *dev, const char *phase)
 }
 
 /*
- * Powered, exclusive, no work. The caller keeps power and backing if a
- * check fails after the first write. Functional reset stays held until DIR0
+ * Powered, exclusive, no work. The caller keeps power and backing after the
+ * first write on all paths. Functional reset stays held until DIR0
  * is empty again. The BIF observation covers reads.
  */
 static int sgx531_publish_held_root(void __iomem *regs, u32 root, u32 reset_root,
@@ -527,7 +531,7 @@ static int sgx531_platform_replay(struct pvrsgx_device *sdev)
 	int drain, err;
 
 	if (!pm_runtime_active(dev) || !sdev->clks_enabled ||
-	    !sdev->sgx531_retained_root || !sdev->sgx531_retained_targets[0]) {
+	    !sdev->sgx531_retained_root || !sdev->sgx531_retained_target) {
 		dev_info(dev, "SGX531 PLUS platform replay refused before register snapshot\n");
 		return -EBUSY;
 	}
@@ -708,23 +712,25 @@ static int sgx531_idle_root_probe(struct pvrsgx_device *sdev)
 			sgx531_kick2_image(root, dma);
 		err = sgx531_idle_root_cycle(sdev->regs, dma, kick2, &touched);
 	}
-	if (err && touched) {
-		sdev->sgx531_retained_root = root;
-		sdev->sgx531_retained_dma = dma;
-		dev_err(dev, "SGX531 root %pad (%zu bytes) verification failed (%d); retaining DMA and power\n",
-			&dma, size, err);
-		/* Bind without registering DRM or enabling runtime PM. */
-		return 0;
+	if (!touched) {
+		dma_free_coherent(dev, size, root, dma);
+		return dev_err_probe(dev, err ?: -EIO, "SGX531 idle root preflight refused\n");
 	}
 
-	dma_free_coherent(dev, size, root, dma);
+	/* A detached directory does not establish downstream DMA retirement. */
+	sdev->sgx531_retained_root = root;
+	sdev->sgx531_retained_dma = dma;
 	if (err)
-		return dev_err_probe(dev, err, "SGX531 idle root preflight refused\n");
-	if (kick2)
-		dev_info(dev, "SGX531 KICK2 marker %#x and root detach verified\n", SGX531_KICK2_MARKER);
+		dev_err(dev, "SGX531 root %pad (%zu bytes) verification failed (%d); retaining DMA and power\n",
+			&dma, size, err);
+	else if (kick2)
+		dev_info(dev, "SGX531 KICK2 marker %#x and root detach verified; retaining DMA and power\n",
+			 SGX531_KICK2_MARKER);
 	else
-		dev_info(dev, "SGX531 idle root published and detached with no kick\n");
-	return -ENODEV;
+		dev_info(dev, "SGX531 idle root published and detached with no kick; retaining DMA and power\n");
+
+	/* Bind without registering DRM or enabling runtime PM. */
+	return 0;
 }
 
 struct sgx531_ccb_irq {
@@ -1125,6 +1131,40 @@ static int sgx531_recovery_bind(struct pvrsgx_device *sdev)
 	return 0;
 }
 
+static int pvrsgx_config_clks(struct device *dev, struct opp_table *table,
+			      struct dev_pm_opp *opp, void *data, bool down)
+{
+	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
+
+	guard(mutex)(&sdev->clk_lock);
+	/* A retained diagnostic can drop its clock during a PM trial. */
+	if (!opp || sdev->clks_enabled || sdev->sgx531_unconfirmed ||
+	    pvrsgx_sgx531_retained(sdev))
+		return -EBUSY;
+
+	return dev_pm_opp_config_clks_simple(dev, table, opp, data, down);
+}
+
+static int pvrsgx_get_cur_freq(struct device *dev, unsigned long *freq)
+{
+	struct pvrsgx_device *sgx = dev_get_drvdata(dev);
+
+	guard(mutex)(&sgx->clk_lock);
+	*freq = clk_get_rate(sgx->clks[0].clk);
+	return *freq ? 0 : -EIO;
+}
+
+static int pvrsgx_get_dev_status(struct device *dev, struct devfreq_dev_status *stat)
+{
+	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
+
+	guard(mutex)(&sdev->clk_lock);
+	if (sdev->sgx531_unconfirmed)
+		return -EIO;
+
+	return sgx_load_status(&sdev->sgx531_load, stat, clk_get_rate(sdev->clks[0].clk));
+}
+
 static int pvrsgx_of_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1154,13 +1194,19 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 		return -ENODEV;
 	if (match->requires_node_resources && (!has_clocks || !has_domain))
 		return dev_err_probe(dev, -EINVAL, "MT8377 GPU requires a clock and power domain\n");
-	if (of_property_present(dev->of_node, "resets"))
+	if (!match->requires_node_resources && of_property_present(dev->of_node, "resets"))
 		return dev_err_probe(dev, -ENODEV, "GPU node resets are unsupported\n");
 	if (has_domain && !dev->pm_domain)
 		return dev_err_probe(dev, -ENODEV, "GPU power domain is not attached\n");
 	if (!has_clocks && !has_domain &&
 	    (!dev->parent || !pm_runtime_enabled(dev->parent)))
 		return dev_err_probe(dev, -ENODEV, "no runtime-PM parent to clock the GPU\n");
+
+	if (match->requires_node_resources) {
+		err = mtk_smi_larb_link(dev);
+		if (err)
+			return dev_err_probe(dev, err, "cannot link GPU arbiter\n");
+	}
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res || resource_size(res) < PVRSGX_REGS_MIN)
@@ -1183,6 +1229,12 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 	sdev->family = pvrsgx_core_family_get(match->core);
 	sdev->irq = irq;
 	sdev->of_self_managed = has_clocks || has_domain;
+	if (match->requires_node_resources) {
+		sdev->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
+		if (IS_ERR(sdev->rst))
+			return dev_err_probe(dev, PTR_ERR(sdev->rst), "failed to get GPU reset\n");
+	}
+	mutex_init(&sdev->clk_lock);
 	platform_set_drvdata(pdev, sdev);
 
 	if (has_clocks) {
@@ -1190,6 +1242,21 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 		if (err <= 0)
 			return dev_err_probe(dev, err ?: -ENODEV, "failed to get GPU clocks\n");
 		sdev->num_clks = err;
+		if (match->requires_node_resources) {
+			struct sgx_devfreq_ops ops = {
+				.config_clks = pvrsgx_config_clks,
+				.get_cur_freq = pvrsgx_get_cur_freq,
+			};
+
+			if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL) ||
+			    IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL) ||
+			    IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_SCENE_RUN))
+				ops.get_dev_status = pvrsgx_get_dev_status;
+			sgx_load_reset(&sdev->sgx531_load);
+			err = sgx_devfreq_init(dev, sdev->clks[0].clk, &ops);
+			if (err)
+				return err;
+		}
 	}
 
 	/* Map only the registers: nothing past them is named (OMAP3 maps 32 MiB). */
@@ -1263,7 +1330,7 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 					err = pvrsgx_sgx531_prepare_pixels(sdev);
 				err = err ?: -ENODEV;
 			}
-			if (sdev->sgx531_retained_root)
+			if (pvrsgx_sgx531_retained(sdev))
 				return 0;
 		} else {
 			err = pvrsgx_probe_common(sdev);
@@ -1299,7 +1366,7 @@ static void pvrsgx_of_remove(struct platform_device *pdev)
 	if (sdev->sgx531_clock_test_retained)
 		return;
 
-	if (sdev->sgx531_retained_root) {
+	if (pvrsgx_sgx531_retained(sdev)) {
 		if (sdev->base.registered)
 			drm_dev_unplug(&sdev->base);
 		dev_err(&pdev->dev, "SGX531 forced detach cannot verify retained root retirement\n");
@@ -1320,7 +1387,7 @@ static void pvrsgx_of_shutdown(struct platform_device *pdev)
 	if (sdev->sgx531_clock_test_retained)
 		return;
 
-	if (sdev->sgx531_retained_root) {
+	if (pvrsgx_sgx531_retained(sdev)) {
 		dev_err(&pdev->dev, "SGX531 shutdown cannot verify retained root retirement\n");
 		return;
 	}

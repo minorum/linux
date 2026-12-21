@@ -1155,7 +1155,9 @@ static void gs_console_disconnect(struct gs_port *port)
 	if (!req)
 		return;
 
-	usb_ep_dequeue(ep, req);
+	/* A connected console also keeps an idle, unqueued request. */
+	if (req->length)
+		usb_ep_dequeue(ep, req);
 	gs_free_req(ep, req);
 }
 

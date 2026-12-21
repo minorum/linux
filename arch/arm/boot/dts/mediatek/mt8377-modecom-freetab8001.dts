@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /dts-v1/;
 
-#include <dt-bindings/interrupt-controller/arm-gic.h>
-#include <dt-bindings/interrupt-controller/irq.h>
-#include <dt-bindings/clock/mediatek,mt8377-clk.h>
-#include <dt-bindings/clock/mediatek,mt8377-mmsys.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/iio/adc/mediatek,mt6329-auxadc.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/mt8377-pinfunc.h>
+
+#include "mt8377.dtsi"
 
 / {
 	model = "MODECOM FreeTAB 8001";
 	compatible = "modecom,freetab8001", "mediatek,mt8377";
-	#address-cells = <1>;
-	#size-cells = <1>;
-	interrupt-parent = <&sysirq>;
 
 	aliases {
 		i2c0 = &pmic_i2c;
 		i2c1 = &charger_i2c;
+		mmc0 = &emmc;
+		mmc1 = &sd_slot;
+		mmc2 = &wifi_mmc;
 		serial2 = &uart2;
 	};
 
@@ -25,39 +25,18 @@
 		bootargs = "console=ttyGS0,115200 loglevel=8";
 	};
 
-	cpus {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		cpu@0 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a9";
-			reg = <0>;
-		};
-
-		cpu@1 {
-			device_type = "cpu";
-			compatible = "arm,cortex-a9";
-			reg = <1>;
-			status = "disabled";
-		};
-	};
-
-	memory@10000000 {
+	/* U-Boot adjusts this bank and reserves any retained LK resources. */
+	memory@0 {
 		device_type = "memory";
-		reg = <0x10000000 0x04000000>;
+		reg = <0 0x40000000>;
 	};
 
-	clk13m: clock-13m {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <13000000>;
-	};
+	dram_opp_table: opp-table-dram {
+		compatible = "operating-points-v2";
 
-	clk26m: clock-26m {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <26000000>;
+		opp-333666666 {
+			opp-hz = /bits/ 64 <333666666>;
+		};
 	};
 
 	backlight: backlight {
@@ -296,331 +275,257 @@
 			70000 486>;
 	};
 
+	sound {
+		compatible = "modecom,freetab8001-audio";
+		audio-controller = <&afe>;
+		audio-codec = <&adda>;
+		aux-devs = <&speaker_amp>;
+		hp-det-gpios = <&pio 60 GPIO_ACTIVE_LOW>;
+	};
+
 	thermal-zones {
 		battery-thermal {
 			polling-delay = <1000>;
 			thermal-sensors = <&battery_thermistor>;
 		};
 	};
+};
 
-	soc {
-		compatible = "simple-bus";
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
+&dramc {
+	operating-points-v2 = <&dram_opp_table>;
+};
 
-		watchdog@c0000000 {
-			compatible = "mediatek,mt8377-wdt";
-			reg = <0xc0000000 0x1c>;
-			timeout-sec = <31>;
+&afe {
+	status = "okay";
+};
+
+&adda {
+	va2-supply = <&va2>;
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&dpi {
+	assigned-clocks = <&infracfg CLK_MT8377_DPI_SEL>;
+	assigned-clock-parents = <&mipi_tx>;
+	status = "okay";
+
+	port {
+		dpi_out: endpoint {
+			remote-endpoint = <&panel_in>;
 		};
+	};
+};
 
-		rtc_clock: power-controller@c1003000 {
-			compatible = "mediatek,mt8377-pwrc";
-			reg = <0xc1003000 0x7c>;
-			interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_LOW>;
-			#clock-cells = <0>;
+&pwm {
+	status = "okay";
+};
+
+&keypad {
+	pinctrl-names = "default";
+	pinctrl-0 = <&keypad_pins>;
+	debounce-delay-ms = <32>;
+	keypad,num-rows = <1>;
+	keypad,num-columns = <2>;
+	linux,keymap = <MATRIX_KEY(0, 0, KEY_VOLUMEDOWN)
+			MATRIX_KEY(0, 1, KEY_VOLUMEUP)>;
+	status = "okay";
+};
+
+&pio {
+	sd_pins: sd-pins {
+		pins {
+			pinmux = <PINMUX_GPIO176__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO177__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO178__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO179__FUNC_MSDC1_DAT3>,
+				 <PINMUX_GPIO180__FUNC_MSDC1_CLK>,
+				 <PINMUX_GPIO181__FUNC_MSDC1_CMD>;
 		};
+	};
 
-		mm2: power-controller@c0006214 {
-			compatible = "mediatek,mt8377-mm2-power-controller";
-			reg = <0xc0006214 0x4>, <0xc0006520 0x4>;
-			clocks = <&apmixedsys CLK_MT8377_MM_PARENT>;
-			#power-domain-cells = <0>;
+	sd_cd_pins: sd-cd-pins {
+		pins {
+			pinmux = <PINMUX_GPIO163__FUNC_EINT25>;
+			bias-pull-up;
 		};
+	};
 
-		gpu@c2060000 {
-			compatible = "mediatek,mt8377-gpu", "img,powervr-sgx531";
-			reg = <0xc2060000 0x10000>;
-			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&mmsys2>;
-			power-domains = <&mm2>;
+	keypad_pins: keypad-pins {
+		pins {
+			pinmux = <PINMUX_GPIO98__FUNC_KP_ROW0>,
+				 <PINMUX_GPIO103__FUNC_KP_COL0>,
+				 <PINMUX_GPIO108__FUNC_KP_COL1>;
 		};
+	};
+};
 
-		mmsys2: clock-controller@c20c0000 {
-			compatible = "mediatek,mt8377-mmsys2", "syscon";
-			reg = <0xc20c0000 0x1000>;
-			clocks = <&apmixedsys CLK_MT8377_G3D_PARENT>;
-			power-domains = <&mm2>;
-			#clock-cells = <0>;
-		};
+&charger_i2c {
+	clock-frequency = <100000>;
+	status = "okay";
 
-		mmsys: clock-controller@c2080000 {
-			compatible = "mediatek,mt8377-mmsys", "syscon";
-			reg = <0xc2080000 0x1000>;
-			#clock-cells = <1>;
-		};
+	touchscreen@14 {
+		compatible = "goodix,gt911";
+		reg = <0x14>;
+		interrupt-parent = <&pio>;
+		interrupts = <6 IRQ_TYPE_EDGE_FALLING>;
+		irq-gpios = <&pio 75 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 86 GPIO_ACTIVE_HIGH>;
+		panel = <&panel>;
+		touchscreen-swapped-x-y;
+	};
 
-		mipi_tx: clock-controller@c20a3800 {
-			compatible = "mediatek,mt8377-mipi-tx";
-			reg = <0xc20a3800 0x34>;
-			clocks = <&clk26m>;
-			#clock-cells = <0>;
-			mediatek,mmsys = <&mmsys>;
-			mediatek,apmixedsys = <&apmixedsys>;
-			mediatek,infracfg = <&infracfg>;
-		};
+	accelerometer@1c {
+		compatible = "domintech,dmard08";
+		reg = <0x1c>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "-1", "0",
+			       "0", "0", "1";
+	};
 
-		display-controller@c208c000 {
-			compatible = "mediatek,mt8377-dpi";
-			reg = <0xc208c000 0xb8>;
-			interrupts = <GIC_SPI 11 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&mmsys CLK_MT8377_MM_DPI>,
-				 <&mmsys CLK_MT8377_MM_LARB1>,
-				 <&mmsys CLK_MT8377_MM_LARB1_EMI>, <&mipi_tx>;
-			clock-names = "engine", "larb", "larb-emi", "pll";
-			mediatek,mmsys = <&mmsys>;
+	magnetometer@30 {
+		compatible = "memsic,mmc3280ma";
+		reg = <0x30>;
+		mount-matrix = "0", "1", "0",
+			       "1", "0", "0",
+			       "0", "0", "-1";
+	};
 
-			port {
-				dpi_out: endpoint {
-					remote-endpoint = <&panel_in>;
-				};
+	charger: charger@36 {
+		compatible = "onnn,ncp1851";
+		reg = <0x36>;
+		monitored-battery = <&battery>;
+		power-supplies = <&usb_phy>;
+		io-channels = <&pmic_adc MT6329_AUXADC_ISENSE>,
+			      <&battery_thermistor>;
+		io-channel-names = "voltage", "temperature";
+		input-current-limit-microamp = <1500000>;
+		shunt-resistor-micro-ohms = <68000>;
+		onnn,power-path;
+		onnn,system-voltage-microvolt = <3400000>;
+	};
+};
+
+&pmic_i2c {
+	clock-frequency = <100000>;
+	mediatek,use-push-pull;
+	status = "okay";
+
+	pmic@60 {
+		compatible = "mediatek,mt6329";
+		reg = <0x60>;
+		clocks = <&rtc_clock CLK_MT8377_RTC_GPIO>;
+		interrupt-parent = <&pio>;
+		interrupts = <9 IRQ_TYPE_EDGE_RISING>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		#address-cells = <0>;
+		mediatek,external-charger;
+
+		keys {
+			compatible = "mediatek,mt6329-keys";
+
+			power {
+				linux,keycodes = <KEY_POWER>;
+				wakeup-source;
 			};
 		};
 
-		infracfg: clock-controller@c0001000 {
-			compatible = "mediatek,mt8377-infracfg";
-			reg = <0xc0001000 0x1000>;
-			clocks = <&clk26m>, <&apmixedsys CLK_MT8377_MAINPLL>,
-				 <&apmixedsys CLK_MT8377_WPLL197>;
-			clock-names = "clk26m", "mainpll", "wpll";
-			#clock-cells = <1>;
+		speaker_amp: amplifier {
+			compatible = "mediatek,mt6329-speaker";
 		};
 
-		apmixedsys: clock-controller@c0007000 {
-			compatible = "mediatek,mt8377-apmixedsys";
-			reg = <0xc0007000 0x1000>;
-			clocks = <&clk26m>;
-			clock-names = "clk26m";
-			#clock-cells = <1>;
+		pmic_adc: adc {
+			compatible = "mediatek,mt6329-auxadc";
+			#io-channel-cells = <1>;
 		};
 
-		pericfg: clock-controller@c1000000 {
-			compatible = "mediatek,mt8377-pericfg";
-			reg = <0xc1000000 0x1000>;
-			clocks = <&infracfg CLK_MT8377_AXI>, <&clk26m>,
-				 <&apmixedsys CLK_MT8377_WPLL197>,
-				 <&apmixedsys CLK_MT8377_WPLL61>;
-			clock-names = "axi", "clk26m", "wpll197", "wpll61";
-			#clock-cells = <1>;
-		};
-
-		apdma: dma-controller@c1001400 {
-			compatible = "mediatek,mt8377-uart-dma";
-			reg = <0xc1001400 0x80>, <0xc1001480 0x80>,
-			      <0xc1001500 0x80>, <0xc1001580 0x80>,
-			      <0xc1001600 0x80>, <0xc1001680 0x80>;
-			interrupts = <GIC_SPI 65 IRQ_TYPE_LEVEL_LOW>,
-				     <GIC_SPI 66 IRQ_TYPE_LEVEL_LOW>,
-				     <GIC_SPI 67 IRQ_TYPE_LEVEL_LOW>,
-				     <GIC_SPI 68 IRQ_TYPE_LEVEL_LOW>,
-				     <GIC_SPI 69 IRQ_TYPE_LEVEL_LOW>,
-				     <GIC_SPI 70 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&pericfg CLK_MT8377_APDMA>;
-			clock-names = "apdma";
-			dma-requests = <6>;
-			#dma-cells = <1>;
-		};
-
-		pwm: pwm@c1008000 {
-			compatible = "mediatek,mt8377-pwm";
-			reg = <0xc1008000 0x210>;
-			#pwm-cells = <2>;
-			clocks = <&infracfg CLK_MT8377_AXI>, <&pericfg CLK_MT8377_PWM456>,
-				 <&pericfg CLK_MT8377_PWM1>, <&pericfg CLK_MT8377_PWM2>,
-				 <&pericfg CLK_MT8377_PWM3>, <&pericfg CLK_MT8377_PWM456>,
-				 <&pericfg CLK_MT8377_PWM456>, <&pericfg CLK_MT8377_PWM456>,
-				 <&pericfg CLK_MT8377_PWM7>;
-			clock-names = "top", "main", "pwm1", "pwm2", "pwm3",
-				      "pwm4", "pwm5", "pwm6", "pwm7";
-		};
-
-		uart2: serial@c100b000 {
-			compatible = "mediatek,mt8377-uart", "mediatek,mt6577-uart";
-			reg = <0xc100b000 0x100>;
-			interrupt-parent = <&sysirq>;
-			interrupts = <GIC_SPI 53 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&pericfg CLK_MT8377_UART2>,
-				 <&pericfg CLK_MT8377_UART2>;
-			clock-names = "baud", "bus";
-			dmas = <&apdma 4>, <&apdma 5>;
-			dma-names = "tx", "rx";
-			status = "disabled";
-		};
-
-		pio: pinctrl@c0005000 {
-			compatible = "mediatek,mt8377-pinctrl";
-			reg = <0xc0005000 0x1000>, <0xc000c000 0x100>;
-			reg-names = "gpio", "eint";
-			interrupt-controller;
-			#interrupt-cells = <2>;
-			#address-cells = <0>;
-			interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_HIGH>;
-			gpio-controller;
-			#gpio-cells = <2>;
-		};
-
-		gic: interrupt-controller@c000b000 {
-			compatible = "arm,cortex-a9-gic";
-			reg = <0xc000b000 0x1000>, <0xc000a100 0x100>;
-			interrupt-controller;
-			#interrupt-cells = <3>;
-			#address-cells = <0>;
-			interrupt-parent = <&gic>;
-		};
-
-		sysirq: interrupt-controller@c0009050 {
-			compatible = "mediatek,mt6577-sysirq";
-			reg = <0xc0009050 0x10>;
-			interrupt-controller;
-			#interrupt-cells = <3>;
-			#address-cells = <0>;
-			interrupt-parent = <&gic>;
-		};
-
-		timer@c1002000 {
-			compatible = "mediatek,mt6577-timer";
-			reg = <0xc1002000 0x80>;
-			interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&clk13m>;
-			clock-names = "system-clk";
-		};
-
-		charger_i2c: i2c@c1012000 {
-			compatible = "mediatek,mt6577-i2c";
-			reg = <0xc1012000 0x70>;
-			interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&pericfg CLK_MT8377_I2C0>;
-			clock-names = "main";
-			clock-div = <16>;
-			clock-frequency = <100000>;
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			touchscreen@14 {
-				compatible = "goodix,gt911";
-				reg = <0x14>;
-				interrupt-parent = <&pio>;
-				interrupts = <6 IRQ_TYPE_EDGE_FALLING>;
-				irq-gpios = <&pio 75 GPIO_ACTIVE_HIGH>;
-				reset-gpios = <&pio 86 GPIO_ACTIVE_HIGH>;
-				panel = <&panel>;
-				touchscreen-swapped-x-y;
-			};
-
-			charger: charger@36 {
-				compatible = "onnn,ncp1851";
-				reg = <0x36>;
-				monitored-battery = <&battery>;
-				power-supplies = <&usb_phy>;
-				io-channels = <&pmic_adc MT6329_AUXADC_ISENSE>,
-					      <&battery_thermistor>;
-				io-channel-names = "voltage", "temperature";
-				input-current-limit-microamp = <1500000>;
-				shunt-resistor-micro-ohms = <68000>;
-				onnn,power-path;
-				onnn,system-voltage-microvolt = <3400000>;
-			};
-		};
-
-		pmic_i2c: i2c@c1014000 {
-			compatible = "mediatek,mt8377-i2c-dual";
-			reg = <0xc1014000 0xc0>;
-			interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&pericfg CLK_MT8377_I2C_DUAL>;
-			clock-names = "main";
-			clock-frequency = <100000>;
-			mediatek,use-push-pull;
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			pmic@60 {
-				compatible = "mediatek,mt6329";
-				reg = <0x60>;
-				clocks = <&rtc_clock>;
-				mediatek,external-charger;
-
-				pmic_adc: adc {
-					compatible = "mediatek,mt6329-auxadc";
-					#io-channel-cells = <1>;
-				};
-
-				pmic_current: current-sensor {
-					compatible = "mediatek,mt6329-fgadc";
-					#io-channel-cells = <0>;
-					va2-supply = <&va2>;
-					shunt-resistor-micro-ohms = <20000>;
-					mediatek,current-calibration-percent = <101>;
-					io-channels = <&pmic_adc MT6329_AUXADC_ISENSE>,
-						      <&battery_thermistor>;
-					io-channel-names = "voltage", "temperature";
-					monitored-battery = <&battery>;
-					power-supplies = <&charger>;
-				};
-
-				regulators {
-					va2: va2 {
-						regulator-name = "mt6329-va2";
-						regulator-boot-on;
-						regulator-always-on;
-					};
-
-					vusb: vusb {
-						regulator-name = "mt6329-vusb";
-						regulator-min-microvolt = <3300000>;
-						regulator-max-microvolt = <3300000>;
-						regulator-boot-on;
-					};
-
-					vmc: vmc {
-						regulator-name = "mt6329-vmc";
-						regulator-min-microvolt = <3300000>;
-						regulator-max-microvolt = <3300000>;
-						regulator-boot-on;
-						regulator-always-on;
-					};
-				};
-			};
-		};
-
-		usb_phy: phy@c1260800 {
-			compatible = "mediatek,mt8377-usb-phy";
-			reg = <0xc1260800 0x800>;
-			clocks = <&apmixedsys CLK_MT8377_UPLL>, <&pericfg CLK_MT8377_USB>;
-			clock-names = "upll", "bus";
-			vusb33-supply = <&vusb>;
-			mediatek,bc11;
-			#phy-cells = <0>;
-		};
-
-		usb@c1210000 {
-			compatible = "mediatek,mt8377-musb";
-			reg = <0xc1210000 0x1000>;
-			interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_LOW>;
-			interrupt-names = "mc";
-			clocks = <&pericfg CLK_MT8377_USB>;
-			clock-names = "bus";
-			phys = <&usb_phy>;
-			phy-names = "usb2-phy";
-			dr_mode = "peripheral";
+		pmic_current: current-sensor {
+			compatible = "mediatek,mt6329-fgadc";
+			#io-channel-cells = <0>;
+			va2-supply = <&va2>;
+			shunt-resistor-micro-ohms = <20000>;
+			mediatek,current-calibration-percent = <101>;
+			io-channels = <&pmic_adc MT6329_AUXADC_ISENSE>,
+				      <&battery_thermistor>;
+			io-channel-names = "voltage", "temperature";
+			monitored-battery = <&battery>;
 			power-supplies = <&charger>;
 		};
 
-		wifi_mmc: mmc@c1240000 {
-		};
+		regulators {
+			va2: va2 {
+				regulator-name = "mt6329-va2";
+				regulator-boot-on;
+				regulator-always-on;
+			};
 
-		mmc@c1220000 {
-			compatible = "mediatek,mt8377-mmc";
-			reg = <0xc1220000 0x1000>;
-			clocks = <&pericfg CLK_MT8377_MSDC0>;
-			clock-names = "source";
-			bus-width = <4>;
-			max-frequency = <52000000>;
-			cap-mmc-highspeed;
-			no-sdio;
-			non-removable;
+			vusb: vusb {
+				regulator-name = "mt6329-vusb";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+			};
+
+			vgp: vgp {
+				regulator-name = "mt6329-vgp";
+				regulator-min-microvolt = <1300000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			vmch: vmch {
+				regulator-name = "mt6329-vmch";
+			};
+
+			vmc: vmc {
+				regulator-name = "mt6329-vmc";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
 		};
 	};
+};
+
+&usb_phy {
+	vusb33-supply = <&vusb>;
+	mediatek,bc11;
+	status = "okay";
+};
+
+&usb {
+	dr_mode = "peripheral";
+	power-supplies = <&charger>;
+	status = "okay";
+};
+
+&sd_slot {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sd_pins>, <&sd_cd_pins>;
+	vmmc-supply = <&vmch>;
+	vqmmc-supply = <&vgp>;
+	bus-width = <4>;
+	max-frequency = <6500000>;
+	cd-gpios = <&pio 163 GPIO_ACTIVE_LOW>;
+	no-1-8-v;
+	no-mmc;
+	no-sdio;
+	status = "okay";
+};
+
+&emmc {
+	assigned-clocks = <&pericfg CLK_MT8377_MSDC0_SEL>;
+	assigned-clock-parents = <&apmixedsys CLK_MT8377_WPLL197>;
+	bus-width = <4>;
+	max-frequency = <52000000>;
+	cap-mmc-highspeed;
+	no-sdio;
+	non-removable;
+	status = "okay";
 };
 
 #include "mt8377-modecom-wifi.dtsi"

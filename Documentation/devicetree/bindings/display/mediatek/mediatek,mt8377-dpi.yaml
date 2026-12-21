@@ -29,22 +29,29 @@ properties:
     maxItems: 1
 
   clocks:
-    items:
-      - description: DPI engine gate
-      - description: SMI LARB1 gate
-      - description: SMI LARB1 EMI gate
-      - description: MIPI TX PLL source
+    minItems: 2
+    maxItems: 4
 
   clock-names:
-    items:
-      - const: engine
-      - const: larb
-      - const: larb-emi
-      - const: pll
+    minItems: 2
+    maxItems: 4
+
+  iommus:
+    maxItems: 1
+
+  interconnects:
+    maxItems: 1
+
+  interconnect-names:
+    const: dma
 
   mediatek,mmsys:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: MMSYS configuration controller providing DPI pin routing
+
+  mediatek,larb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SMI arbiter supplying the memory path
 
   power-domains:
     maxItems: 1
@@ -62,22 +69,50 @@ required:
   - mediatek,mmsys
   - port
 
+if:
+  required:
+    - mediatek,larb
+then:
+  properties:
+    clock-names:
+      minItems: 2
+      items:
+        - const: engine
+        - const: pll
+        - const: pixel
+        - const: interface
+          description: Additional top gate required during scanout.
+else:
+  properties:
+    clocks:
+      minItems: 4
+    clock-names:
+      items:
+        - const: engine
+        - const: larb
+        - const: larb-emi
+        - const: pll
+
 additionalProperties: false
 
 examples:
   - |
     #include <dt-bindings/interrupt-controller/arm-gic.h>
     #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/clock/mediatek,mt8377-clk.h>
     #include <dt-bindings/clock/mediatek,mt8377-mmsys.h>
 
     display-controller@c208c000 {
         compatible = "mediatek,mt8377-dpi";
         reg = <0xc208c000 0xb8>;
         interrupts = <GIC_SPI 11 IRQ_TYPE_LEVEL_LOW>;
-        clocks = <&mmsys CLK_MT8377_MM_DPI>,
-                 <&mmsys CLK_MT8377_MM_LARB1>,
-                 <&mmsys CLK_MT8377_MM_LARB1_EMI>, <&mipi_tx>;
-        clock-names = "engine", "larb", "larb-emi", "pll";
+        clocks = <&mmsys CLK_MT8377_MM_DPI>, <&mipi_tx>,
+                 <&infracfg CLK_MT8377_TOP_DPI>,
+                 <&infracfg CLK_MT8377_TOP_SPI>;
+        clock-names = "engine", "pll", "pixel", "interface";
+        assigned-clocks = <&infracfg CLK_MT8377_DPI_SEL>;
+        assigned-clock-parents = <&mipi_tx>;
+        mediatek,larb = <&larb1>;
         mediatek,mmsys = <&mmsys>;
 
         port {

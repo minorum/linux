@@ -138,7 +138,7 @@ static int pvrsgx_runtime_suspend(struct device *dev)
 	}
 
 	/* Forbidden in pvrsgx_power_init(); allowed by hand, a stop would gate the island. */
-	if (sdev->sgx531_retained_root || island_always_on(sdev))
+	if (pvrsgx_sgx531_retained(sdev) || island_always_on(sdev))
 		return -EBUSY;
 	mutex_lock(&sdev->reset_lock);
 	pvrsgx_fw_stop(sdev);
@@ -164,7 +164,7 @@ static int pvrsgx_runtime_resume(struct device *dev)
 	     READ_ONCE(sdev->sgx531_pm_trial) == SGX531_PM_TRIAL_SUSPENDING))
 		return pvrsgx_clocks_enable(sdev);
 
-	if (sdev->sgx531_retained_root)
+	if (pvrsgx_sgx531_retained(sdev))
 		return -EBUSY;
 
 	/* A failed start loses the device: run_job then fails every job with -EIO. */
@@ -196,7 +196,7 @@ static int pvrsgx_suspend(struct device *dev)
 	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
 	int err;
 
-	if (sdev->sgx531_retained_root)
+	if (pvrsgx_sgx531_retained(sdev))
 		return -EBUSY;
 
 	/*
@@ -227,7 +227,7 @@ static int pvrsgx_resume(struct device *dev)
 	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
 	int err;
 
-	if (sdev->sgx531_retained_root)
+	if (pvrsgx_sgx531_retained(sdev))
 		return -EBUSY;
 	err = pm_runtime_force_resume(dev);
 	pvrsgx_job_unquiesce(sdev);

@@ -40,34 +40,33 @@ static void __init reserve_bad_mem(u64 pattern, phys_addr_t start_bad, phys_addr
 static void __init memtest(u64 pattern, phys_addr_t start_phys, phys_addr_t size)
 {
 	u64 *p, *start, *end;
-	phys_addr_t start_bad, last_bad;
+	phys_addr_t start_bad = 0;
+	bool bad = false;
 	phys_addr_t start_phys_aligned;
 	const size_t incr = sizeof(pattern);
 
 	start_phys_aligned = ALIGN(start_phys, incr);
+	if (size < start_phys_aligned - start_phys + incr)
+		return;
 	start = __va(start_phys_aligned);
 	end = start + (size - (start_phys_aligned - start_phys)) / incr;
-	start_bad = 0;
-	last_bad = 0;
-
-	VM_WARN_ON_ONCE(size < start_phys_aligned - start_phys);
 
 	for (p = start; p < end; p++)
 		WRITE_ONCE(*p, pattern);
 
 	for (p = start; p < end; p++, start_phys_aligned += incr) {
-		if (READ_ONCE(*p) == pattern)
-			continue;
-		if (start_phys_aligned == last_bad + incr) {
-			last_bad += incr;
-			continue;
+		if (READ_ONCE(*p) != pattern) {
+			/* A run of bad words can start at physical address zero. */
+			if (!bad)
+				start_bad = start_phys_aligned;
+			bad = true;
+		} else if (bad) {
+			reserve_bad_mem(pattern, start_bad, start_phys_aligned);
+			bad = false;
 		}
-		if (start_bad)
-			reserve_bad_mem(pattern, start_bad, last_bad + incr);
-		start_bad = last_bad = start_phys_aligned;
 	}
-	if (start_bad)
-		reserve_bad_mem(pattern, start_bad, last_bad + incr);
+	if (bad)
+		reserve_bad_mem(pattern, start_bad, start_phys_aligned);
 
 	early_memtest_done = true;
 }

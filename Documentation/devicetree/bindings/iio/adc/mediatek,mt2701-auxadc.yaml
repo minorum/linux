@@ -28,6 +28,7 @@ properties:
           - mediatek,mt7622-auxadc
           - mediatek,mt7986-auxadc
           - mediatek,mt8173-auxadc
+          - mediatek,mt8377-auxadc
       - items:
           - enum:
               - mediatek,mt7623-auxadc

@@ -110,9 +110,11 @@ struct drm_powervr_sgx_obj_array {
  * @count: One fill, or zero for the legacy two-fill batch.
  *
  * A single fill needs a 4096-byte object and the pair needs 8192 bytes.
- * Each page is overwritten with a 16x16 ABGR8888 image at byte offset
- * 64 and guard words. Fill 1 requires successful completion of fill 0.
- * Each slot can be used once per boot.
+ * On success each page receives a checked 16x16 ABGR8888 image at byte
+ * offset 64 and guard words. The driver leaves the output unchanged on
+ * failure. Wait for the fence before accessing the output. Fill 1
+ * requires successful completion of fill 0 and may reuse its output
+ * object. Each private GPU slot can be used once per boot.
  */
 struct drm_powervr_sgx_ioctl_sgx531_fill_args {
 	__u32 handle;

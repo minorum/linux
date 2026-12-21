@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/clk/mt8377.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -9,11 +10,17 @@
 #include <linux/iopoll.h>
 #include <linux/math64.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/sizes.h>
 #include <linux/timekeeping.h>
+#include <soc/mediatek/smi.h>
+
+#include "powervr-sgx-devfreq.h"
+#include "powervr-sgx-load.h"
 
 #define SGX_CORE_ID		0x20
 #define SGX_CORE_ID_MODEL	GENMASK(31, 16)
@@ -57,6 +64,7 @@
 #define SGX_DPM_STATE_TASK	0x694
 #define SGX_DPM_CONTROL_TASK	0x698
 #define SGX_DPM_TASK_CLEAR	2
+#define SGX_EVENT_HOST_ENABLE2	0x110
 #define SGX_EVENT_HOST_CLEAR2	0x114
 #define SGX_EVENT_STATUS2	0x118
 #define SGX_EVENT_DPM_TA_FREE_LOAD BIT(0)
@@ -624,7 +632,7 @@ static int sgx_test_ring_head(struct device *dev, __le32 *command, u32 expected)
 }
 
 static int sgx_test_exec(struct device *dev, void __iomem *regs, unsigned int mode,
-			 bool *quiesced, bool *reset_held, struct sgx_irq_test *irq_test,
+			 bool *stopped, struct sgx_irq_test *irq_test,
 			 __le32 *command)
 {
 	u32 pds_offset = mode == SGX_TEST_PDS_BOUNDARY ? SZ_4K - SGX_TEST_PDS_DATA_SIZE :
@@ -747,7 +755,7 @@ static int sgx_test_exec(struct device *dev, void __iomem *regs, unsigned int mo
 
 	dev_warn(dev, "kicking PDS with test VA %#x\n", SGX_TEST_PDS_VA + pds_offset);
 	msleep(20);
-	*quiesced = false;
+	*stopped = false;
 	if (irq_test) {
 		bool ring = mode == SGX_TEST_COMMAND_RING;
 		u32 doorbell = mode >= SGX_TEST_SUBMIT_REV110 ? SGX_EVENT_KICK : SGX_EVENT_KICK2;
@@ -789,9 +797,8 @@ static int sgx_test_exec(struct device *dev, void __iomem *regs, unsigned int mo
 		return -EIO;
 
 	writel(0, regs + SGX_EVENT_TIMER);
-	/* Leave PDS and USE in reset until the directory is removed. */
-	*quiesced = true;
-	*reset_held = true;
+	/* A local stop does not prove that downstream writes have retired. */
+	*stopped = true;
 	if (expect_fault || data_fault) {
 		if (status & SGX_BIF_INT_FAULT) {
 			writel(SGX_BIF_CTRL_PAUSE, regs + SGX_BIF_CTRL);
@@ -836,8 +843,38 @@ restore_setup:
 	return ret;
 }
 
-static int sgx_bif_set_directory(void __iomem *regs, u32 base, u32 ctrl)
+struct sgx_test_root {
+	void *cpu;
+	dma_addr_t dma;
+	size_t size;
+};
+
+struct sgx_device {
+	struct clk *clk;
+	struct clk_bulk_data cache_clks[2];
+	struct reset_control *rst;
+	void __iomem *regs;
+	void __iomem *gdc;
+	struct sgx_test_root *root;
+	struct mutex clk_lock;
+	bool enabled;
+	bool identified;
+	bool isolated;
+	bool clk_fault;
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+	atomic64_t event_request;
+	u32 cache_vetoes;
+	bool reject_restart;
+	unsigned long rejected_rate;
+	struct sgx_load load;
+#endif
+};
+
+static int sgx_bif_set_directory(struct device *dev, void __iomem *regs,
+				 struct sgx_test_root *root, u32 ctrl)
 {
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+	u32 base = root ? lower_32_bits(root->dma) : 0;
 	u32 status;
 	int ret;
 
@@ -846,8 +883,14 @@ static int sgx_bif_set_directory(void __iomem *regs, u32 base, u32 ctrl)
 	if (ret)
 		return ret;
 
-	/* Restore bypass before removing the last directory. */
-	if (!base)
+	/*
+	 * Publish ownership before the first write that could make the
+	 * allocation visible. Even a failed readback cannot undo that write.
+	 * Only the empty-directory test ever switches back to bypass.
+	 */
+	if (root)
+		WRITE_ONCE(sgx->root, root);
+	else
 		writel(ctrl, regs + SGX_BIF_CTRL);
 	writel(base, regs + SGX_BIF_DIR_LIST_BASE0);
 	writel(ctrl | SGX_BIF_CTRL_INVAL, regs + SGX_BIF_CTRL);
@@ -956,7 +999,7 @@ static int sgx_test_ta_step_clears(struct device *dev, void __iomem *regs)
 }
 
 static int sgx_test_vdm(struct device *dev, void __iomem *regs, unsigned int mode,
-			bool *quiesced, bool *reset_held, __le32 *scratch)
+			bool *stopped, __le32 *scratch)
 {
 	const u32 clear_events = SGX_EVENT_DPM_STATE_CLEAR |
 				 SGX_EVENT_DPM_CONTROL_CLEAR | SGX_EVENT_OTPM_INV;
@@ -1069,7 +1112,7 @@ static int sgx_test_vdm(struct device *dev, void __iomem *regs, unsigned int mod
 		else
 			writel((SGX_TEST_USE_VA >> 8) | BIT(24), regs + SGX_USE_CODE_BASE15);
 	}
-	*quiesced = false;
+	*stopped = false;
 	if (mapped) {
 		stop |= SGX_SOFT_RESET_DPM | SGX_SOFT_RESET_TE;
 
@@ -1273,8 +1316,7 @@ stop_ta:
 	writel(stop, regs + SGX_SOFT_RESET);
 	if ((readl(regs + SGX_SOFT_RESET) & stop) != stop)
 		return -EIO;
-	*quiesced = true;
-	*reset_held = true;
+	*stopped = true;
 	if (mode == SGX_TEST_VDM_TYPE6_BIT9_SURFACE_FETCH && kicked)
 		writel(surface_saved, regs + SGX531_TA_SURFACE_CONFIG);
 	if (term_te_control && kicked)
@@ -1362,7 +1404,7 @@ restore_clocks:
 }
 
 static int sgx_test_dpm_free_load(struct device *dev, void __iomem *regs,
-				 bool *quiesced, bool *reset_held)
+				 bool *stopped)
 {
 	u32 saved[ARRAY_SIZE(sgx_dpm_probe_regs)];
 	u32 gate, gate2, event, status, fault;
@@ -1386,7 +1428,7 @@ static int sgx_test_dpm_free_load(struct device *dev, void __iomem *regs,
 	sgx_dpm_probe_setup(regs, SGX_TEST_PDS_VA, saved);
 	dev_info(dev, "loading DPM TA free list at %#x\n",
 		 SGX_TEST_PDS_VA + SGX_TEST_DPM_PAGES * SZ_4K);
-	*quiesced = false;
+	*stopped = false;
 	writel(1, regs + SGX_DPM_TA_FREE_LOAD);
 	ret = read_poll_timeout(readl, event,
 				event & SGX_EVENT_DPM_TA_FREE_LOAD ||
@@ -1398,8 +1440,7 @@ static int sgx_test_dpm_free_load(struct device *dev, void __iomem *regs,
 	writel(SGX_SOFT_RESET_DPM, regs + SGX_SOFT_RESET);
 	if (!(readl(regs + SGX_SOFT_RESET) & SGX_SOFT_RESET_DPM))
 		return -EIO;
-	*quiesced = true;
-	*reset_held = true;
+	*stopped = true;
 
 	if (status & SGX_BIF_INT_FAULT) {
 		ret = -EIO;
@@ -1462,6 +1503,8 @@ static void sgx_dpm_probe_map(void *directory, dma_addr_t addr, u32 base,
 static int sgx_test_directory(struct platform_device *pdev, void __iomem *regs)
 {
 	struct device *dev = &pdev->dev;
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+	struct sgx_test_root *root;
 	struct sgx_irq_test shader_irq = { .regs = regs };
 	u32 ctrl = readl(regs + SGX_BIF_CTRL);
 	unsigned int mode = IS_ENABLED(CONFIG_DRM_POWERVR_SGX_EXEC_TEST) ?
@@ -1480,11 +1523,11 @@ static int sgx_test_directory(struct platform_device *pdev, void __iomem *regs)
 	bool populated = mode && mode != SGX_TEST_PDS_FAULT && !vdm;
 	bool stores = mode == SGX_TEST_DATA_STORE || mode == SGX_TEST_READ_ONLY_STORE;
 	size_t size = SZ_4K;
-	bool quiesced = true, reset_held = false;
+	bool stopped = true;
 	dma_addr_t addr;
 	void *directory;
 	__le32 *scratch = NULL;
-	int ret, restore, irq = -1;
+	int ret, irq = -1;
 
 	if (mode > SGX_TEST_VDM_TYPE6_NEUTRAL_BACKED_POST_EMIT)
 		return -EINVAL;
@@ -1511,7 +1554,7 @@ static int sgx_test_directory(struct platform_device *pdev, void __iomem *regs)
 	}
 
 	if (mode == SGX_TEST_PDS_READ)
-		return sgx_test_exec(dev, regs, mode, &quiesced, &reset_held, NULL, NULL);
+		return sgx_test_exec(dev, regs, mode, &stopped, NULL, NULL);
 
 	if (ctrl != SGX_BIF_CTRL_BYPASS || readl(regs + SGX_BIF_DIR_LIST_BASE0) ||
 	    readl(regs + SGX_EVENT_PDS_ENABLE) ||
@@ -1544,11 +1587,15 @@ static int sgx_test_directory(struct platform_device *pdev, void __iomem *regs)
 		size *= mode == SGX_TEST_DATA_LOAD || stores || mode >= SGX_TEST_VERTEX_LOAD ? 6 : 5;
 	if (mode >= SGX_TEST_VDM_TYPE6_BIT9_BACKED_CLEARS)
 		size += ARRAY_SIZE(sgx531_context_base_regs) * SZ_4K;
+	root = devm_kzalloc(dev, sizeof(*root), GFP_KERNEL);
+	if (!root)
+		return -ENOMEM;
+
 	directory = dma_alloc_coherent(dev, size, &addr, GFP_KERNEL);
 	if (!directory)
 		return -ENOMEM;
 
-	if (!addr || !IS_ALIGNED(addr, SZ_4K)) {
+	if (!addr || !IS_ALIGNED(addr, SZ_4K) || addr > U32_MAX - (size - 1)) {
 		ret = -EINVAL;
 		goto free_directory;
 	}
@@ -1873,29 +1920,35 @@ static int sgx_test_directory(struct platform_device *pdev, void __iomem *regs)
 		if (ret)
 			goto free_directory;
 	}
-	ret = sgx_bif_set_directory(regs, lower_32_bits(addr), 0);
+	root->cpu = directory;
+	root->dma = addr;
+	root->size = size;
+	ret = sgx_bif_set_directory(dev, regs, root, 0);
 	if (!ret && mode == SGX_TEST_DPM_FREE_LOAD)
-		ret = sgx_test_dpm_free_load(dev, regs, &quiesced, &reset_held);
+		ret = sgx_test_dpm_free_load(dev, regs, &stopped);
 	else if (!ret && vdm)
-		ret = sgx_test_vdm(dev, regs, mode, &quiesced, &reset_held, scratch);
+		ret = sgx_test_vdm(dev, regs, mode, &stopped, scratch);
 	else if (!ret && mode >= SGX_TEST_PDS_SETUP)
-		ret = sgx_test_exec(dev, regs, mode, &quiesced, &reset_held,
+		ret = sgx_test_exec(dev, regs, mode, &stopped,
 				    irq >= 0 ? &shader_irq : NULL,
 				    sgx_test_is_submit(mode) ? directory + 5 * SZ_4K : NULL);
 	if (irq >= 0)
 		free_irq(irq, &shader_irq);
-	if (!quiesced) {
-		dev_err(dev, "GPU task did not quiesce, retaining DMA memory\n");
+	if (!sgx->root)
+		goto free_directory;
+	if (ret)
+		return ret;
+	if (!stopped) {
+		dev_err(dev, "GPU task did not stop locally\n");
+		return -EBUSY;
+	}
+	if (mode == SGX_TEST_DIRECTORY_ONLY) {
+		ret = sgx_bif_set_directory(dev, regs, NULL, ctrl);
+		if (!ret)
+			dev_info(dev, "BIF directory programmed and restored\n");
 		return ret;
 	}
-	restore = sgx_bif_set_directory(regs, 0, ctrl);
-	if (restore) {
-		/* The GPU may still reference this page. Keep it allocated. */
-		dev_err(dev, "could not restore BIF directory: %d\n", restore);
-		return restore;
-	}
-	if (reset_held)
-		writel(0, regs + SGX_SOFT_RESET);
+	/* Keep the original root and any asserted local reset in place. */
 	if (stores) {
 		__le32 *data = directory + 5 * SZ_4K;
 		u32 expected = mode == SGX_TEST_DATA_STORE ? SGX_TEST_DATA_MARKER :
@@ -1909,8 +1962,7 @@ static int sgx_test_directory(struct platform_device *pdev, void __iomem *regs)
 		dev_info(dev, "shader store test %u: scratch %#010x, expected %#010x, result %d\n",
 			 mode, actual, expected, ret);
 	}
-	if (!ret)
-		dev_info(dev, "BIF directory programmed and restored\n");
+	return ret;
 
 free_directory:
 	dma_free_coherent(dev, size, directory, addr);
@@ -2034,59 +2086,423 @@ static void sgx_test_timer_rate(struct device *dev, void __iomem *regs, struct c
 	}
 }
 
-static int sgx_probe(struct platform_device *pdev)
+/*
+ * The identification driver never schedules work. Refuse to cut the
+ * clock if another owner left a directory, a request or an event live.
+ * A quiet core is not proof of write completion beyond the GPU.
+ */
+static bool sgx_core_idle(void __iomem *regs)
 {
-	struct device *dev = &pdev->dev;
-	void __iomem *regs;
-	struct clk *clk;
+	return !readl(regs + SGX_SOFT_RESET) &&
+	       !readl(regs + SGX_CLKGATECTL) && !readl(regs + SGX_CLKGATECTL2) &&
+	       readl(regs + SGX_BIF_CTRL) == SGX_BIF_CTRL_BYPASS &&
+	       !readl(regs + SGX_BIF_DIR_LIST_BASE0) &&
+	       !(readl(regs + SGX_BIF_MEM_REQ_STATUS) & SGX_BIF_MEM_REQ_READS) &&
+	       !(readl(regs + SGX_BIF_INT_STATUS) & SGX_BIF_INT_FAULT) &&
+	       !readl(regs + SGX_EVENT_PDS_ENABLE) && !readl(regs + SGX_EVENT_TIMER) &&
+	       !readl(regs + SGX_EVENT_HOST_ENABLE) && !readl(regs + SGX_EVENT_HOST_ENABLE2) &&
+	       !readl(regs + SGX_EVENT_STATUS) && !readl(regs + SGX_EVENT_STATUS2);
+}
+
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_TIMER_RATE_TEST) && \
+	IS_BUILTIN(CONFIG_COMMON_CLK_MT8377_MMSYS) && \
+	!IS_ENABLED(CONFIG_DRM_POWERVR_SGX_MMU_TEST) && \
+	!IS_ENABLED(CONFIG_DRM_POWERVR_SGX_IRQ_TEST)
+static bool timer_active;
+module_param(timer_active, bool, 0600);
+MODULE_PARM_DESC(timer_active, "Sample the rootless timer with internal clocks active");
+
+static int sgx_test_active_timer(struct device *dev, void __iomem *regs, struct clk *clk)
+{
+	u32 baseline, status;
+	int ret;
+
+	if (!READ_ONCE(timer_active))
+		return 0;
+	if (!sgx_core_idle(regs))
+		return -EBUSY;
+	ret = mt8377_mmsys2_read_gpu_idle(dev, &baseline);
+	if (ret || !(baseline & BIT(0)))
+		return ret ?: -EBUSY;
+
+	/* The first clock control alone has previously cleared MFG_IDLE. */
+	writel(SGX531_DONOR_CLKGATECTL, regs + SGX_CLKGATECTL);
+	ret = mt8377_mmsys2_read_gpu_idle(dev, &status);
+	if (!ret && (readl(regs + SGX_CLKGATECTL) != SGX531_DONOR_CLKGATECTL ||
+		     (status & BIT(0))))
+		ret = -EIO;
+	if (!ret) {
+		dev_info(dev, "rootless timer, MFG status %#x -> %#x\n", baseline, status);
+		sgx_test_timer_rate(dev, regs, clk);
+	}
+	writel(0, regs + SGX_CLKGATECTL);
+	if (!sgx_core_idle(regs) || mt8377_mmsys2_read_gpu_idle(dev, &status) ||
+	    status != baseline)
+		return dev_err_probe(dev, -EIO, "GPU clock test did not restore idle\n");
+
+	dev_info(dev, "rootless timer restored MFG status %#x\n", status);
+	return ret;
+}
+#else
+static int sgx_test_active_timer(struct device *dev, void __iomem *regs, struct clk *clk)
+{
+	return 0;
+}
+#endif
+
+static void sgx_clock_release(void *data)
+{
+	struct sgx_device *sgx = data;
+
+	if (sgx->enabled && !sgx->root && !sgx->isolated && !sgx->clk_fault) {
+		clk_disable_unprepare(sgx->clk);
+		sgx->enabled = false;
+	}
+}
+
+/*
+ * An asserted clear event coexists with MFG_IDLE. Veto a local stop
+ * while either wrapper, the cache state machine or an operation is
+ * active. None of these bits certifies completion of downstream writes.
+ */
+#define GDC_STATE	0x00
+#define GDC_OP		0x04
+#define GDC_ACTIVITY	GENMASK(11, 0)
+#define GDC_QUIESCENT	BIT(3)
+
+static bool sgx_gdc_busy(struct sgx_device *sgx)
+{
+	if (!sgx->enabled || !sgx->gdc)
+		return false;
+
+	return readl(sgx->gdc + GDC_OP) ||
+	       (readl(sgx->gdc + GDC_STATE) & GDC_ACTIVITY) != GDC_QUIESCENT;
+}
+
+static bool sgx_stop_blocked(struct sgx_device *sgx)
+{
+	lockdep_assert_held(&sgx->clk_lock);
+	return (sgx->enabled && sgx->identified && !sgx_core_idle(sgx->regs)) ||
+	       sgx_gdc_busy(sgx);
+}
+
+static int sgx_runtime_suspend(struct device *dev)
+{
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+
+	guard(mutex)(&sgx->clk_lock);
+	if (READ_ONCE(sgx->root) || sgx->isolated || sgx->clk_fault || sgx_stop_blocked(sgx))
+		return -EBUSY;
+	sgx_clock_release(sgx);
+	return 0;
+}
+
+static int sgx_clock_enable(struct device *dev)
+{
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+	void __iomem *regs = sgx->regs;
+	bool switching = sgx->isolated;
 	u32 id, revision;
 	int ret;
 
-	regs = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(regs))
-		return PTR_ERR(regs);
-
-	clk = devm_clk_get(dev, NULL);
-	if (IS_ERR(clk))
-		return dev_err_probe(dev, PTR_ERR(clk), "failed to get GPU clock\n");
-
-	ret = devm_pm_runtime_enable(dev);
+	ret = clk_prepare_enable(sgx->clk);
 	if (ret)
-		return ret;
-
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret)
-		return ret;
-
-	ret = clk_prepare_enable(clk);
-	if (ret) {
-		pm_runtime_put_sync(dev);
 		return dev_err_probe(dev, ret, "failed to enable GPU clock\n");
+	sgx->enabled = true;
+	/* Reconnect the interface before any access to the core. */
+	if (switching) {
+		ret = mt8377_mmsys2_gpu_protect(sgx->clk, false);
+		if (ret) {
+			sgx->clk_fault = true;
+			return dev_err_probe(dev, ret, "GPU interface did not reopen\n");
+		}
+		WRITE_ONCE(sgx->isolated, false);
+	}
+	ret = reset_control_status(sgx->rst);
+	if (ret) {
+		ret = dev_err_probe(dev, ret < 0 ? ret : -EBUSY, "GPU reset unavailable\n");
+		goto release;
 	}
 
 	id = readl(regs + SGX_CORE_ID);
 	revision = readl(regs + SGX_CORE_REVISION);
-
-	if (FIELD_GET(SGX_CORE_ID_MODEL, id) != MT8377_SGX_CORE_ID)
-		ret = dev_err_probe(dev, -ENODEV, "unexpected GPU ID %#010x revision %#010x\n",
-				    id, revision);
-	else {
-		dev_info(dev, "SGX531 core ID %#010x revision %#010x\n", id, revision);
-		if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_MMU_TEST))
-			dev_dbg(dev, "BIF control %08x, status %08x, fault %08x, directory %08x, requests %08x\n",
-				readl(regs + SGX_BIF_CTRL), readl(regs + SGX_BIF_INT_STATUS),
-				readl(regs + SGX_BIF_FAULT), readl(regs + SGX_BIF_DIR_LIST_BASE0),
-				readl(regs + SGX_BIF_MEM_REQ_STATUS));
-	}
-
-	if (!ret && IS_ENABLED(CONFIG_DRM_POWERVR_SGX_TIMER_RATE_TEST)) {
+	if (FIELD_GET(SGX_CORE_ID_MODEL, id) != MT8377_SGX_CORE_ID) {
+		dev_err(dev, "unexpected GPU ID %#010x revision %#010x\n", id, revision);
+		ret = -ENODEV;
+	} else if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_TIMER_RATE_TEST)) {
 		if (revision != MT8377_SGX_REV_110)
 			ret = -ENODEV;
-		else
-			sgx_test_timer_rate(dev, regs, clk);
+		else {
+			sgx_test_timer_rate(dev, regs, sgx->clk);
+			ret = sgx_test_active_timer(dev, regs, sgx->clk);
+		}
+	}
+	if (ret)
+		goto release;
+
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+	/* Software-only rejection after a real protected restart and ID check. */
+	if (switching && sgx->reject_restart) {
+		sgx->reject_restart = false;
+		sgx->rejected_rate = clk_get_rate(sgx->clk);
+		ret = -ECANCELED;
+		goto release;
+	}
+	/* Exclude the clock stop and diagnostic startup reads from the new OPP. */
+	sgx_load_reset(&sgx->load);
+#endif
+	return 0;
+
+release:
+	/*
+	 * Restart already reopened the slave port for identification. A
+	 * retry at the previous rate needs another protected stop. Consult
+	 * only the independent cache and wrapper after an identification
+	 * error. If protection fails, keep the clocks and power.
+	 */
+	if (switching) {
+		int err = sgx_gdc_busy(sgx) ? -EBUSY :
+			  mt8377_mmsys2_gpu_protect(sgx->clk, true);
+
+		if (err) {
+			if (err == -EUCLEAN)
+				WRITE_ONCE(sgx->isolated, true);
+			sgx->clk_fault = true;
+			return dev_err_probe(dev, -EIO, "GPU rollback protection failed: %d\n", err);
+		}
+	}
+	sgx_clock_release(sgx);
+	if (switching)
+		WRITE_ONCE(sgx->isolated, true);
+	return ret;
+}
+
+static int sgx_runtime_resume(struct device *dev)
+{
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+
+	guard(mutex)(&sgx->clk_lock);
+	if (sgx->clk_fault)
+		return -EIO;
+	return sgx_clock_enable(dev);
+}
+
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+static int sgx_event_status(struct device *dev, struct devfreq_dev_status *stat);
+
+static bool event_live;
+module_param(event_live, bool, 0400);
+MODULE_PARM_DESC(event_live, "An SGX event timer interval is in progress");
+static atomic64_t event_switch;
+
+static int sgx_event_switch_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&event_switch));
+}
+
+static const struct kernel_param_ops sgx_event_switch_ops = {
+	.get = sgx_event_switch_get,
+};
+
+module_param_cb(event_switch, &sgx_event_switch_ops, NULL, 0400);
+MODULE_PARM_DESC(event_switch, "Monotonic nanoseconds at the last diagnostic clock stop");
+#endif
+
+static bool sgx_clock_stopped(struct sgx_device *sgx)
+{
+	lockdep_assert_held(&sgx->clk_lock);
+	if (sgx->enabled)
+		return false;
+
+	/* Only the named clock set can hold the cache across a protected stop. */
+	return !sgx->cache_clks[0].clk ||
+	       (sgx->isolated && !mt8377_mmsys2_gpu_stopped(sgx->clk));
+}
+
+/*
+ * Runtime PM can hold the identification device on with no work in
+ * flight. Keep the domain and LARB references, but stop the coupled
+ * GPU clocks before reparenting. The render driver cannot use this
+ * contract. Neither can a probe that has published a BIF directory.
+ */
+static int sgx_config_clks(struct device *dev, struct opp_table *table,
+			   struct dev_pm_opp *opp, void *data, bool down)
+{
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+	unsigned long old;
+	int ret;
+
+	guard(mutex)(&sgx->clk_lock);
+	if (sgx->clk_fault)
+		return -EIO;
+	if (!opp || READ_ONCE(sgx->root) || (sgx->enabled && !sgx->identified))
+		return -EBUSY;
+	if (!sgx->enabled)
+		return dev_pm_opp_config_clks_simple(dev, table, opp, data, down);
+
+	old = clk_get_rate(sgx->clk);
+	if (!old)
+		return -EIO;
+	if (old == dev_pm_opp_get_freq(opp))
+		return 0;
+	if (sgx_stop_blocked(sgx)) {
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+		sgx->cache_vetoes++;
+#endif
+		return -EBUSY;
 	}
 
-	if (!ret && IS_ENABLED(CONFIG_DRM_POWERVR_SGX_IRQ_TEST))
+	/*
+	 * Keep both shared SRAM clocks running while the MFG gates and
+	 * AXI way close for a parent change. The core clock also holds
+	 * these gates when prepared. Drop the extra votes only with
+	 * the core clock back on. Older descriptions have the core alone.
+	 */
+	if (sgx->cache_clks[0].clk) {
+		ret = clk_bulk_prepare_enable(ARRAY_SIZE(sgx->cache_clks), sgx->cache_clks);
+		if (ret)
+			return ret;
+		ret = mt8377_mmsys2_gpu_protect(sgx->clk, true);
+		if (ret) {
+			if (ret == -EUCLEAN) {
+				WRITE_ONCE(sgx->isolated, true);
+				sgx->clk_fault = true;
+			}
+			goto drop_cache;
+		}
+	}
+
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+	if (atomic64_xchg(&sgx->event_request, 0))
+		atomic64_set(&event_switch, ktime_get_ns());
+#endif
+	sgx_clock_release(sgx);
+	if (sgx->cache_clks[0].clk)
+		WRITE_ONCE(sgx->isolated, true);
+	if (!sgx_clock_stopped(sgx)) {
+		dev_err(dev, "GPU clock stop not confirmed\n");
+		sgx->clk_fault = true;
+		return -EIO;
+	}
+
+	ret = dev_pm_opp_config_clks_simple(dev, table, opp, data, down);
+	if (!ret && clk_get_rate(sgx->clk) != dev_pm_opp_get_freq(opp))
+		ret = -EIO;
+	if (!ret)
+		ret = sgx_clock_enable(dev);
+	if (ret && !sgx->clk_fault &&
+	    (!sgx_clock_stopped(sgx) || clk_set_rate(sgx->clk, old) ||
+	     clk_get_rate(sgx->clk) != old || sgx_clock_enable(dev))) {
+		dev_err(dev, "Failed to restore GPU clock at %lu Hz\n", old);
+		sgx->clk_fault = true;
+		ret = -EIO;
+	}
+
+drop_cache:
+	if (sgx->cache_clks[0].clk && sgx->enabled)
+		clk_bulk_disable_unprepare(ARRAY_SIZE(sgx->cache_clks), sgx->cache_clks);
+
+	return ret;
+}
+
+static int sgx_get_cur_freq(struct device *dev, unsigned long *freq)
+{
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+	/* devfreq_set_target() samples the old rate before ->target(). */
+	if (smp_load_acquire(&event_live))
+		atomic64_cmpxchg(&sgx->event_request, 0, ktime_get_ns());
+#endif
+	guard(mutex)(&sgx->clk_lock);
+	if (sgx->clk_fault)
+		return -EIO;
+	*freq = clk_get_rate(sgx->clk);
+	return *freq ? 0 : -EIO;
+}
+
+static int sgx_probe(struct platform_device *pdev)
+{
+	static const struct sgx_devfreq_ops ops = {
+		.supports_cooling = !IS_ENABLED(CONFIG_DRM_POWERVR_SGX_MMU_TEST) &&
+				    !IS_ENABLED(CONFIG_DRM_POWERVR_SGX_IRQ_TEST),
+		.config_clks = sgx_config_clks,
+		.get_cur_freq = sgx_get_cur_freq,
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+		.get_dev_status = sgx_event_status,
+#endif
+	};
+	struct device *dev = &pdev->dev;
+	struct sgx_device *sgx;
+	struct resource *res;
+	void __iomem *regs;
+	u32 revision;
+	int ret;
+
+	sgx = devm_kzalloc(dev, sizeof(*sgx), GFP_KERNEL);
+	if (!sgx)
+		return -ENOMEM;
+	mutex_init(&sgx->clk_lock);
+	platform_set_drvdata(pdev, sgx);
+	regs = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(regs))
+		return PTR_ERR(regs);
+	sgx->regs = regs;
+
+	/* Older trees describe only the core register window. */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	if (res) {
+		if (resource_size(res) < 0x60)
+			return -EINVAL;
+		sgx->gdc = devm_ioremap_resource(dev, res);
+		if (IS_ERR(sgx->gdc))
+			return PTR_ERR(sgx->gdc);
+	}
+
+	sgx->clk = devm_clk_get(dev, NULL);
+	if (IS_ERR(sgx->clk))
+		return dev_err_probe(dev, PTR_ERR(sgx->clk), "failed to get GPU clock\n");
+
+	if (of_property_present(dev->of_node, "clock-names")) {
+		sgx->cache_clks[0].id = "gdc";
+		sgx->cache_clks[1].id = "gdc-half";
+		ret = devm_clk_bulk_get(dev, ARRAY_SIZE(sgx->cache_clks), sgx->cache_clks);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to get cache clocks\n");
+	}
+
+	sgx->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
+	if (IS_ERR(sgx->rst))
+		return dev_err_probe(dev, PTR_ERR(sgx->rst), "failed to get GPU reset\n");
+
+	ret = mtk_smi_larb_link(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot link GPU arbiter\n");
+
+	/* Balance an active clock even if a user disabled autosuspend. */
+	ret = devm_add_action_or_reset(dev, sgx_clock_release, sgx);
+	if (ret)
+		return ret;
+	ret = sgx_devfreq_init(dev, sgx->clk, &ops);
+	if (ret)
+		return ret;
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ret;
+
+	revision = readl(regs + SGX_CORE_REVISION);
+	dev_info(dev, "SGX531 core ID %#010x revision %#010x\n",
+		 readl(regs + SGX_CORE_ID), revision);
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_MMU_TEST))
+		dev_dbg(dev, "BIF control %08x, status %08x, fault %08x, directory %08x, requests %08x\n",
+			readl(regs + SGX_BIF_CTRL), readl(regs + SGX_BIF_INT_STATUS),
+			readl(regs + SGX_BIF_FAULT), readl(regs + SGX_BIF_DIR_LIST_BASE0),
+			readl(regs + SGX_BIF_MEM_REQ_STATUS));
+
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_IRQ_TEST))
 		ret = sgx_test_timer_irq(pdev, regs);
 
 	if (!ret && IS_ENABLED(CONFIG_DRM_POWERVR_SGX_MMU_TEST)) {
@@ -2096,11 +2512,39 @@ static int sgx_probe(struct platform_device *pdev)
 			ret = sgx_test_directory(pdev, regs);
 	}
 
-	clk_disable_unprepare(clk);
-	pm_runtime_put_sync(dev);
+	/*
+	 * Stay bound even on a failed diagnostic. Losing the device would
+	 * drop PM and allow a second owner to reuse the GPU address space.
+	 */
+	if (sgx->root) {
+		if (ret)
+			dev_err(dev, "GPU diagnostic failed after publication: %d\n", ret);
+		dev_warn(dev, "retaining %zu DMA bytes and GPU power until cold recovery\n",
+			 sgx->root->size);
+		return 0;
+	}
 
+	if (!ret) {
+		guard(mutex)(&sgx->clk_lock);
+		sgx->identified = true;
+	}
+	pm_runtime_put_sync(dev);
 	return ret;
 }
+
+static int sgx_prepare(struct device *dev)
+{
+	struct sgx_device *sgx = dev_get_drvdata(dev);
+
+	guard(mutex)(&sgx->clk_lock);
+	return READ_ONCE(sgx->root) || sgx->isolated || sgx->clk_fault ? -EBUSY : 0;
+}
+
+static const struct dev_pm_ops sgx_pm_ops = {
+	.prepare = sgx_prepare,
+	RUNTIME_PM_OPS(sgx_runtime_suspend, sgx_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+};
 
 static const struct of_device_id sgx_of_match[] = {
 	{ .compatible = "mediatek,mt8377-gpu" },
@@ -2113,6 +2557,16 @@ static struct platform_driver sgx_driver = {
 	.driver = {
 		.name = "powervr-sgx",
 		.of_match_table = sgx_of_match,
+		.pm = pm_ptr(&sgx_pm_ops),
+		.suppress_bind_attrs = IS_ENABLED(CONFIG_DRM_POWERVR_SGX_MMU_TEST),
 	},
 };
 builtin_platform_driver(sgx_driver);
+
+#ifdef CONFIG_DRM_POWERVR_SGX_KUNIT_TEST
+#include "powervr-sgx-test.c"
+#endif
+
+#ifdef CONFIG_DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+#include "powervr-sgx-event-test.c"
+#endif

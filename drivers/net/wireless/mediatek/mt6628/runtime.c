@@ -246,7 +246,7 @@ static int mt6628_runtime_rx(struct mt6628_dev *dev, unsigned int port,
 			     const struct mt6628_sdio_status *status)
 {
 	unsigned int i, len = 0, offset = 0;
-	u32 generation = mt6628_radio_rx_generation(dev);
+	u32 generation = 0;
 	int ret;
 
 	for (i = 0; i < status->rx_count[port]; i++)
@@ -258,7 +258,9 @@ static int mt6628_runtime_rx(struct mt6628_dev *dev, unsigned int port,
 	if (len > 37888)
 		return -EMSGSIZE;
 	dev->rx_snapshot->count = 0;
-	if (!port && dev->wmt && dev->info.firmware_version == 0x0101 && dev->wiphy) {
+	/* Drain SDIO even when the MAC is stopped, but skip its UART reads. */
+	if (!port && dev->wmt && dev->info.firmware_version == 0x0101 &&
+	    mt6628_radio_rx_generation(dev, &generation)) {
 		ret = mt6628_wmt_rx_capture(dev->wmt, status->rx_len[port],
 					   status->rx_count[port], dev->rx_snapshot);
 		if (ret == -EREMOTEIO)

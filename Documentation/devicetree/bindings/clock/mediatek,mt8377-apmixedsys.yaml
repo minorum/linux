@@ -10,10 +10,14 @@ maintainers:
   - Michal Andrzejczak <mit.mis@gmail.com>
 
 description:
-  The analog clock controller provides MAINPLL, nominal WPLL197MHz and
-  WPLL61MHz outputs, and UPLL enable control with an unknown output rate.
-  PLL rate programming is not supported. Firmware configuration is retained;
-  shared firmware consumers require these outputs to remain on.
+  The mixed-signal controller supplies PLLs for the CPU, system bus,
+  memory, peripherals and multimedia engines. The DRAM clock reports the
+  rate of the trained memory configuration. The main reference is
+  the 26 MHz crystal. The Cortex-A9 ring oscillator meter has its own
+  gate for the 26 MHz measurement window. The clock output to the fuel
+  gauge has an independent selector and enable in the same register as
+  the analog MIPI reference. Its crystal input can be observed without
+  changing the output or switching the clock source.
 
 properties:
   compatible:
@@ -23,12 +27,19 @@ properties:
   reg:
     maxItems: 1
   clocks:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: Crystal reference
+      - description: Low-noise 32.768 kHz RTC output for the audio PLL
   clock-names:
+    minItems: 1
     items:
       - const: clk26m
+      - const: abb32k
   '#clock-cells':
     const: 1
+  thermal-sensor:
+    $ref: /schemas/thermal/mediatek,mt8377-thermal.yaml#
 
 required:
   - compatible

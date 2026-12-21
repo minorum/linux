@@ -11,6 +11,15 @@ maintainers:
 
 allOf:
   - $ref: serial.yaml#
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: mediatek,mt8377-uart
+    then:
+      properties:
+        resets: false
 
 description: |
   The MediaTek UART is based on the basic 8250 UART and compatible
@@ -62,6 +71,10 @@ properties:
     description: The base address of the UART register bank
     maxItems: 1
 
+  resets:
+    maxItems: 1
+    description: Dedicated controller reset
+
   clocks:
     minItems: 1
     items:
@@ -73,6 +86,13 @@ properties:
     items:
       - const: baud
       - const: bus
+
+  interconnects:
+    maxItems: 1
+    description: Path from the UART DMA master to system memory
+
+  interconnect-names:
+    const: dma
 
   dmas:
     items:
@@ -117,6 +137,10 @@ required:
   - reg
   - clocks
   - interrupts
+
+dependencies:
+  interconnects: [ interconnect-names, dmas ]
+  interconnect-names: [ interconnects ]
 
 unevaluatedProperties: false
 

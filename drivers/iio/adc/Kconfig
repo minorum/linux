@@ -1349,6 +1349,14 @@ config MEDIATEK_MT6577_AUXADC
 	  This driver can also be built as a module. If so, the module will be
 	  called mt6577_auxadc.
 
+config MEDIATEK_MT8377_AUXADC
+	tristate "MediaTek MT8377 auxiliary ADC"
+	depends on (ARCH_MEDIATEK || COMPILE_TEST) && HAS_IOMEM
+	help
+	  Support immediate conversions on the external inputs and the
+	  internal temperature multiplexer of the MT8377 auxiliary ADC.
+	  The module is called mt8377-auxadc.
+
 config MEN_Z188_ADC
 	tristate "MEN 16z188 ADC IP Core support"
 	depends on MCB

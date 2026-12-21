@@ -8,6 +8,7 @@
 #include <linux/phy/phy.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
+#include <linux/reset.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -17,7 +18,13 @@
 #define MT8377_L1INTM 0xa4
 
 struct mt8377_glue {
+	struct musb *musb;
+	u32 irq_mask;
+	bool suspended;
+	bool bus_off;
+	bool rearm;
 	struct clk *bus;
+	struct reset_control *rst;
 	struct phy *phy;
 	struct device *dev;
 	struct power_supply *charger;
@@ -134,9 +141,13 @@ static u16 mt8377_clearw(void __iomem *base, u32 offset)
 static irqreturn_t mt8377_interrupt(int irq, void *data)
 {
 	struct musb *musb = data;
+	struct mt8377_glue *glue = dev_get_drvdata(musb->controller->parent);
 	unsigned long flags;
 	irqreturn_t result = IRQ_NONE;
 
+	/* The shared IRQ can be raised while our interface clock is off. */
+	if (READ_ONCE(glue->suspended))
+		return IRQ_NONE;
 	spin_lock_irqsave(&musb->lock, flags);
 	musb->int_usb = musb_readb(musb->mregs, MUSB_INTRUSB) &
 			musb_readb(musb->mregs, MUSB_INTRUSBE);
@@ -163,6 +174,15 @@ static int mt8377_init(struct musb *musb)
 	ret = clk_prepare_enable(glue->bus);
 	if (ret)
 		return ret;
+	/* Keep the bus interface out of reset for the entire PHY session. */
+	ret = reset_control_deassert(glue->rst);
+	if (ret)
+		goto disable_clock;
+	ret = reset_control_status(glue->rst);
+	if (ret) {
+		ret = ret > 0 ? -EIO : ret;
+		goto disable_clock;
+	}
 	ret = phy_set_mode(glue->phy, PHY_MODE_USB_DEVICE);
 	if (ret)
 		goto disable_clock;
@@ -179,6 +199,8 @@ static int mt8377_init(struct musb *musb)
 	musb_writel(musb->mregs, MT8377_L1INTM, 7);
 	musb->dyn_fifo = true;
 	musb->isr = mt8377_interrupt;
+	glue->musb = musb;
+	WRITE_ONCE(glue->suspended, false);
 	return 0;
 exit_phy:
 	phy_exit(glue->phy);
@@ -192,18 +214,25 @@ static int mt8377_exit(struct musb *musb)
 	struct mt8377_glue *glue = dev_get_drvdata(musb->controller->parent);
 	int ret;
 
-	musb_writel(musb->mregs, MT8377_L1INTM, 0);
-	musb_writeb(musb->mregs, MUSB_POWER, 0);
-	ret = phy_power_off(glue->phy);
-	if (ret)
-		return ret;
+	glue->musb = NULL;
+	if (!glue->suspended) {
+		musb_writel(musb->mregs, MT8377_L1INTM, 0);
+		musb_writeb(musb->mregs, MUSB_POWER, 0);
+		ret = phy_power_off(glue->phy);
+		if (ret)
+			return ret;
+	}
 	phy_exit(glue->phy);
-	clk_disable_unprepare(glue->bus);
+	if (!glue->bus_off)
+		clk_disable(glue->bus);
+	clk_unprepare(glue->bus);
+	glue->bus_off = false;
+	glue->rearm = false;
 	return 0;
 }
 
 static const struct musb_platform_ops mt8377_ops = {
-	.quirks = MUSB_INDEXED_EP,
+	.quirks = MUSB_INDEXED_EP | MUSB_G_DISCONNECT_ON_SUSPEND,
 	.init = mt8377_init,
 	.exit = mt8377_exit,
 	.clearb = mt8377_clearb,
@@ -257,6 +286,9 @@ static int mt8377_probe(struct platform_device *pdev)
 	glue = devm_kzalloc(&pdev->dev, sizeof(*glue), GFP_KERNEL);
 	if (!glue)
 		return -ENOMEM;
+	glue->rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
+	if (IS_ERR(glue->rst))
+		return dev_err_probe(&pdev->dev, PTR_ERR(glue->rst), "Missing USB reset\n");
 	glue->bus = devm_clk_get(&pdev->dev, "bus");
 	if (IS_ERR(glue->bus))
 		return dev_err_probe(&pdev->dev, PTR_ERR(glue->bus), "Missing bus clock\n");
@@ -274,6 +306,86 @@ static int mt8377_probe(struct platform_device *pdev)
 	return devm_add_action_or_reset(&pdev->dev, mt8377_unregister, musb);
 }
 
+static int mt8377_restore_link(struct mt8377_glue *glue)
+{
+	struct musb *musb = glue->musb;
+	int ret = 0;
+
+	if (glue->rearm) {
+		ret = enable_irq_wake(musb->nIrq);
+		musb->irq_wake = !ret;
+		glue->rearm = false;
+	}
+	WRITE_ONCE(glue->suspended, false);
+	musb_writel(musb->mregs, MT8377_L1INTM, glue->irq_mask);
+
+	return ret;
+}
+
+static int mt8377_suspend(struct device *dev)
+{
+	struct mt8377_glue *glue = dev_get_drvdata(dev);
+	struct musb *musb = glue->musb;
+	int ret;
+
+	/*
+	 * The MUSB child has saved its context. A suspended host link can
+	 * still wake shallow sleep, but a disconnected gadget cannot.
+	 */
+	if (!musb)
+		return 0;
+	if (glue->suspended)
+		return -EIO;
+	if (musb->g.connected)
+		return 0;
+	if (musb->irq_wake) {
+		ret = disable_irq_wake(musb->nIrq);
+		if (ret)
+			return ret;
+		musb->irq_wake = 0;
+		glue->rearm = true;
+	}
+
+	glue->irq_mask = musb_readl(musb->mregs, MT8377_L1INTM);
+	musb_writel(musb->mregs, MT8377_L1INTM, 0);
+	WRITE_ONCE(glue->suspended, true);
+	synchronize_irq(musb->nIrq);
+
+	ret = phy_power_off(glue->phy);
+	if (ret) {
+		mt8377_restore_link(glue);
+		return ret;
+	}
+	/* Keep the parent prepared while the AP sleep controller runs. */
+	clk_disable(glue->bus);
+	glue->bus_off = true;
+
+	return 0;
+}
+
+static int mt8377_resume(struct device *dev)
+{
+	struct mt8377_glue *glue = dev_get_drvdata(dev);
+	int ret;
+
+	if (!glue->suspended)
+		return 0;
+
+	if (glue->bus_off) {
+		ret = clk_enable(glue->bus);
+		if (ret)
+			return ret;
+		glue->bus_off = false;
+	}
+	ret = phy_power_on(glue->phy);
+	if (ret)
+		return ret;
+
+	return mt8377_restore_link(glue);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt8377_pm, mt8377_suspend, mt8377_resume);
+
 static const struct of_device_id mt8377_match[] = {
 	{ .compatible = "mediatek,mt8377-musb" },
 	{ .compatible = "mediatek,mt6577-musb" },
@@ -286,6 +398,7 @@ static struct platform_driver mt8377_driver = {
 	.driver = {
 		.name = "mt8377-musb",
 		.of_match_table = mt8377_match,
+		.pm = pm_sleep_ptr(&mt8377_pm),
 	},
 };
 module_platform_driver(mt8377_driver);

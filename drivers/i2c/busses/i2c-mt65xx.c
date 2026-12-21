@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/reset.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -32,6 +33,7 @@
 #define I2C_HS_NACKERR			(1 << 2)
 #define I2C_ACKERR			(1 << 1)
 #define I2C_TRANSAC_COMP		(1 << 0)
+#define MT6577_I2C_FIFO_IRQS		(I2C_HS_NACKERR | I2C_ACKERR | I2C_TRANSAC_COMP)
 #define I2C_TRANSAC_START		(1 << 0)
 #define I2C_RS_MUL_CNFG			(1 << 15)
 #define I2C_RS_MUL_TRIG			(1 << 14)
@@ -298,6 +300,7 @@ struct mtk_i2c {
 	bool have_pmic;			/* can use i2c pins from PMIC */
 	bool use_push_pull;		/* IO config push-pull mode */
 
+	int fifo_irq;			/* Single-aperture MT6577 hosts */
 	u16 irq_stat;			/* interrupt status */
 	unsigned int clk_src_div;
 	unsigned int speed_hz;		/* The speed in transfer */
@@ -1322,6 +1325,18 @@ static irqreturn_t mtk_i2c_irq(int irqno, void *dev_id)
 	u16 intr_stat;
 
 	intr_stat = mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+	if (!i2c->pdmabase) {
+		u16 mask;
+
+		if (!(intr_stat & MT6577_I2C_FIFO_IRQS))
+			return IRQ_NONE;
+
+		/* The FIFO path samples and clears status after STOP. */
+		mask = mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
+		mtk_i2c_writew(i2c, mask & ~MT6577_I2C_FIFO_IRQS, OFFSET_INTR_MASK);
+		complete(&i2c->msg_complete);
+		return IRQ_HANDLED;
+	}
 	mtk_i2c_writew(i2c, intr_stat, OFFSET_INTR_STAT);
 
 	/*
@@ -1346,7 +1361,6 @@ static irqreturn_t mtk_i2c_irq(int irqno, void *dev_id)
 
 #define MT6577_I2C_FIFO_DEPTH 8
 #define MT6577_I2C_FIFO_EMPTY BIT(0)
-#define MT6577_I2C_FIFO_IRQS (I2C_HS_NACKERR | I2C_ACKERR | I2C_TRANSAC_COMP)
 
 static const struct i2c_adapter_quirks mt6577_i2c_fifo_quirks = {
 	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN,
@@ -1362,7 +1376,7 @@ static int mtk_i2c_transfer_fifo(struct i2c_adapter *adap, struct i2c_msg *msgs,
 	struct mtk_i2c *i2c = i2c_get_adapdata(adap);
 	struct i2c_msg *rx = NULL;
 	bool combined = num == 2;
-	u16 status, control, length, start;
+	u16 status, control, length, start, mask;
 	int ret, i;
 
 	/* The adapter quirks constrain the message count, directions and lengths. */
@@ -1378,7 +1392,8 @@ static int mtk_i2c_transfer_fifo(struct i2c_adapter *adap, struct i2c_msg *msgs,
 	ret = clk_bulk_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
 	if (ret)
 		return ret;
-	if ((mtk_i2c_readw(i2c, OFFSET_INTR_MASK) & MT6577_I2C_FIFO_IRQS) ||
+	mask = mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
+	if ((mask & MT6577_I2C_FIFO_IRQS) ||
 	    (mtk_i2c_readw(i2c, OFFSET_INTR_STAT) & MT6577_I2C_FIFO_IRQS) ||
 	    (mtk_i2c_readw(i2c, OFFSET_START) & I2C_TRANSAC_START) ||
 	    !(mtk_i2c_readw(i2c, OFFSET_FIFO_STAT) & MT6577_I2C_FIFO_EMPTY)) {
@@ -1411,12 +1426,36 @@ static int mtk_i2c_transfer_fifo(struct i2c_adapter *adap, struct i2c_msg *msgs,
 		for (i = 0; i < msgs[0].len; i++)
 			writeb(msgs[0].buf[i], i2c->base);
 
-	writel(I2C_TRANSAC_START, i2c->base + 0x24);
-	ret = read_poll_timeout(mtk_i2c_readw, status,
-				status & MT6577_I2C_FIFO_IRQS, 20, 100000,
-				false, i2c, OFFSET_INTR_STAT);
-	if (ret)
-		goto disable;
+	if (i2c->fifo_irq) {
+		unsigned long done;
+
+		reinit_completion(&i2c->msg_complete);
+		enable_irq(i2c->fifo_irq);
+		mtk_i2c_writew(i2c, mask | MT6577_I2C_FIFO_IRQS, OFFSET_INTR_MASK);
+		writel(I2C_TRANSAC_START, i2c->base + 0x24);
+		done = wait_for_completion_timeout(&i2c->msg_complete, msecs_to_jiffies(100));
+
+		/* Synchronize with the handler before disabling the only clock. */
+		disable_irq(i2c->fifo_irq);
+		if (!done)
+			mtk_i2c_writew(i2c, mask, OFFSET_INTR_MASK);
+		status = mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+		if (!(status & MT6577_I2C_FIFO_IRQS)) {
+			ret = -ETIMEDOUT;
+			goto disable;
+		}
+		if (!done) {
+			dev_warn(i2c->dev, "Missing I2C interrupt, using polling\n");
+			i2c->fifo_irq = 0;
+		}
+	} else {
+		writel(I2C_TRANSAC_START, i2c->base + 0x24);
+		ret = read_poll_timeout(mtk_i2c_readw, status,
+					status & MT6577_I2C_FIFO_IRQS, 20, 100000,
+					false, i2c, OFFSET_INTR_STAT);
+		if (ret)
+			goto disable;
+	}
 
 	/* A NACK can be visible while the controller is still sending STOP. */
 	ret = read_poll_timeout(mtk_i2c_readw, start,
@@ -1425,6 +1464,7 @@ static int mtk_i2c_transfer_fifo(struct i2c_adapter *adap, struct i2c_msg *msgs,
 	if (ret)
 		goto disable;
 
+	status |= mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
 	if (status & (I2C_HS_NACKERR | I2C_ACKERR))
 		ret = -ENXIO;
 	if (!ret && rx) {
@@ -1495,6 +1535,7 @@ static int mtk_i2c_parse_dt(struct device_node *np, struct mtk_i2c *i2c)
 static int mtk_i2c_fifo_probe(struct platform_device *pdev, struct mtk_i2c *i2c)
 {
 	struct device *dev = &pdev->dev;
+	struct reset_control *rst;
 	unsigned int sample, step, rate;
 	int ret;
 
@@ -1514,6 +1555,27 @@ static int mtk_i2c_fifo_probe(struct platform_device *pdev, struct mtk_i2c *i2c)
 	if (ret)
 		return ret;
 	i2c->timing_reg = (sample << 8) | step;
+	i2c->fifo_irq = platform_get_irq_optional(pdev, 0);
+	if (i2c->fifo_irq == -ENXIO)
+		i2c->fifo_irq = 0;
+	else if (i2c->fifo_irq < 0)
+		return i2c->fifo_irq;
+	if (i2c->fifo_irq) {
+		init_completion(&i2c->msg_complete);
+		ret = devm_request_irq(dev, i2c->fifo_irq, mtk_i2c_irq, IRQF_NO_AUTOEN,
+				       dev_name(dev), i2c);
+		if (ret)
+			return dev_err_probe(dev, ret, "Cannot request FIFO IRQ\n");
+	}
+
+	rst = devm_reset_control_get_optional_exclusive(dev, NULL);
+	if (IS_ERR(rst))
+		return dev_err_probe(dev, PTR_ERR(rst), "failed to get I2C reset\n");
+
+	ret = reset_control_deassert(rst);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to release I2C reset\n");
+
 	ret = clk_bulk_prepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
 	if (ret)
 		return ret;

@@ -169,13 +169,42 @@ config JZ4780_NEMC
 	  the Ingenic JZ4780. This controller is used to handle external
 	  memory devices such as NAND and SRAM.
 
+config MTK_MT8377_DRAMC
+	bool "MediaTek MT8377 DRAM controller"
+	depends on (ARCH_MEDIATEK || COMPILE_TEST) && OF && PM_DEVFREQ
+	select DEVFREQ_GOV_PERFORMANCE
+	help
+	  Manage the trained DDR3 operating point and monitor memory timing,
+	  refresh and power management state across system sleep. Control
+	  automatic idle power-down through PM QoS latency tolerance. Governors
+	  can use the EMI monitor to measure DRAM load. Keep PHY training and
+	  the memory PLL unchanged.
+
+config MTK_MT8377_DRAMC_KUNIT_TEST
+	bool "KUnit checks for MT8377 DRAM policies" if !KUNIT_ALL_TESTS
+	depends on MTK_MT8377_DRAMC && ARM && COMMON_CLK && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check trained timing masks, idle admission, PM QoS and devfreq
+	  selection on a private device without changing hardware. With
+	  the manual MT8377 clock tests, a separate diagnostic suite can
+	  sample the live phase detector on the Modecom RAM test image.
+
 config MTK_SMI
-	tristate "MediaTek SoC Memory Controller driver" if COMPILE_TEST
+	tristate "MediaTek SoC Memory Controller driver" if COMPILE_TEST || COMMON_CLK_MT8377
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	help
 	  This driver is for the Memory Controller module in MediaTek SoCs,
 	  mainly help enable/disable iommu and control the power domain and
 	  clocks for each local arbiter.
+
+config MTK_SMI_KUNIT_TEST
+	bool "KUnit checks for MT8377 SMI route ownership" if !KUNIT_ALL_TESTS
+	depends on MTK_SMI=y && ARM && COMMON_CLK && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise runtime power management, M4U routing, invalidation and
+	  bandwidth filter replay with private register banks and a test clock.
 
 config DA8XX_DDRCTL
 	bool "Texas Instruments da8xx DDR2/mDDR driver"

@@ -8,6 +8,7 @@
  *
  */
 
+#include <dt-bindings/clock/mediatek,mt8377-clk.h>
 #include <linux/clk-provider.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
@@ -15,12 +16,19 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/pm_wakeirq.h>
+#include <linux/pm.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mfd/mt6397/rtc.h>
 #include <linux/reboot.h>
 #include <linux/spinlock.h>
 
+#define MT8377_RTC_RELOAD	BIT(5)
+#define MT8377_RTC_CLRPKY	BIT(4)
+#define MT8377_RTC_POWER_ON	BIT(2)
+#define MT8377_RTC_OSC32CON	0x4c
+#define MT8377_RTC_ABB_EN	BIT(11)
+#define MT8377_RTC_CON		0x78
+#define MT8377_RTC_F32KOB	BIT(5)
 #define MT8377_RTC_IRQ_STA	0x04
 #define MT8377_RTC_IRQ_EN	0x08
 #define MT8377_RTC_AL_MASK	0x10
@@ -63,6 +71,10 @@ struct mt6323_pwrc {
 	const struct mt6323_pwrc_data *data;
 	raw_spinlock_t lock;
 	struct clk_hw clock;
+	struct clk_hw abb;
+	bool abb_inherited;
+	int rtc_irq;
+	bool wake_armed;
 };
 
 static int mt8377_pwrc_wait(struct mt6323_pwrc *pwrc)
@@ -131,11 +143,15 @@ static int mt8377_rtc_set_clock(struct mt6323_pwrc *pwrc, bool enable)
 		if (ret || (users & GENMASK(12, 8)))
 			goto out;
 	}
-	ret = regmap_read(pwrc->regmap, 0x78, &con);
+	ret = regmap_read(pwrc->regmap, MT8377_RTC_CON, &con);
 	if (ret)
 		goto out;
-	con = enable ? con & ~BIT(5) : con | BIT(5);
-	ret = mt6323_pwrc_write(pwrc, 0x78, con);
+	con = enable ? con & ~MT8377_RTC_F32KOB : con | MT8377_RTC_F32KOB;
+	ret = mt6323_pwrc_write(pwrc, MT8377_RTC_CON, con);
+	if (!ret)
+		ret = regmap_read(pwrc->regmap, MT8377_RTC_CON, &con);
+	if (!ret && !!(con & MT8377_RTC_F32KOB) == enable)
+		ret = -EIO;
 out:
 	raw_spin_unlock_irqrestore(&pwrc->lock, flags);
 	return ret;
@@ -174,14 +190,16 @@ err:
 
 static bool mt8377_pwrc_readable(struct device *dev, unsigned int reg)
 {
-	return reg == RTC_BBPU || reg == 0x58 || reg == 0x78 ||
+	return reg == RTC_BBPU || reg == MT8377_RTC_OSC32CON ||
+	       reg == 0x58 || reg == MT8377_RTC_CON ||
 	       reg == MT8377_RTC_IRQ_STA || reg == MT8377_RTC_IRQ_EN ||
 	       (reg >= MT8377_RTC_TC_SEC && reg <= MT8377_RTC_AL_YEAR);
 }
 
 static bool mt8377_pwrc_writeable(struct device *dev, unsigned int reg)
 {
-	return reg == RTC_BBPU || reg == 0x68 || reg == 0x74 || reg == 0x78 ||
+	return reg == RTC_BBPU || reg == MT8377_RTC_OSC32CON ||
+	       reg == 0x68 || reg == 0x74 || reg == MT8377_RTC_CON ||
 	       reg == MT8377_RTC_IRQ_EN || reg == MT8377_RTC_AL_MASK ||
 	       (reg >= MT8377_RTC_TC_SEC && reg <= MT8377_RTC_AL_YEAR);
 }
@@ -195,7 +213,7 @@ static const struct regmap_config mt8377_pwrc_regmap = {
 	.reg_bits = 32,
 	.val_bits = 16,
 	.reg_stride = 4,
-	.max_register = 0x78,
+	.max_register = MT8377_RTC_CON,
 	.fast_io = true,
 	.use_raw_spinlock = true,
 	.cache_type = REGCACHE_NONE,
@@ -219,6 +237,28 @@ static void mt8377_rtc_clock_unprepare(struct clk_hw *hw)
 		dev_err(pwrc->dev, "failed to disable RTC clock: %d\n", ret);
 }
 
+/* Serialize with OSC32CON unlock and reload, including atomic CCF queries. */
+static bool mt8377_rtc_output(struct mt6323_pwrc *pwrc, unsigned int reg,
+			      unsigned int mask, unsigned int enabled)
+{
+	unsigned long flags;
+	unsigned int val;
+	int ret;
+
+	raw_spin_lock_irqsave(&pwrc->lock, flags);
+	ret = regmap_read(pwrc->regmap, reg, &val);
+	raw_spin_unlock_irqrestore(&pwrc->lock, flags);
+
+	return !ret && (val & mask) == enabled;
+}
+
+static int mt8377_rtc_clock_enabled(struct clk_hw *hw)
+{
+	struct mt6323_pwrc *pwrc = container_of(hw, struct mt6323_pwrc, clock);
+
+	return mt8377_rtc_output(pwrc, MT8377_RTC_CON, MT8377_RTC_F32KOB, 0);
+}
+
 static unsigned long mt8377_rtc_clock_rate(struct clk_hw *hw, unsigned long parent)
 {
 	return 32768;
@@ -227,6 +267,100 @@ static unsigned long mt8377_rtc_clock_rate(struct clk_hw *hw, unsigned long pare
 static const struct clk_ops mt8377_rtc_clock_ops = {
 	.prepare = mt8377_rtc_clock_prepare,
 	.unprepare = mt8377_rtc_clock_unprepare,
+	.is_prepared = mt8377_rtc_clock_enabled,
+	.is_enabled = mt8377_rtc_clock_enabled,
+	.recalc_rate = mt8377_rtc_clock_rate,
+};
+
+/* OSC32CON has its own write protocol. Keep all oscillator trim bits. */
+static int mt8377_rtc_osc_write(struct mt6323_pwrc *pwrc, unsigned int value)
+{
+	int ret;
+
+	ret = regmap_write(pwrc->regmap, MT8377_RTC_OSC32CON, value);
+	return ret ?: mt8377_pwrc_wait(pwrc);
+}
+
+static int mt8377_rtc_set_abb(struct mt6323_pwrc *pwrc, bool enable)
+{
+	unsigned int con, bbpu, value;
+	unsigned long flags;
+	int ret;
+
+	raw_spin_lock_irqsave(&pwrc->lock, flags);
+	ret = mt8377_pwrc_wait(pwrc);
+	if (ret)
+		goto out;
+	ret = regmap_read(pwrc->regmap, MT8377_RTC_OSC32CON, &con);
+	if (ret)
+		goto out;
+	if (enable)
+		pwrc->abb_inherited = con & MT8377_RTC_ABB_EN;
+	if (pwrc->abb_inherited || !!(con & MT8377_RTC_ABB_EN) == enable)
+		goto out;
+
+	/* Reload is a BBPU write. Never issue it with the power bit clear. */
+	ret = regmap_read(pwrc->regmap, RTC_BBPU, &bbpu);
+	if (ret)
+		goto out;
+	if (!(bbpu & MT8377_RTC_POWER_ON) || (bbpu & MT8377_RTC_CLRPKY)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	ret = mt8377_pwrc_unlock(pwrc);
+	if (ret)
+		goto out;
+	ret = mt8377_rtc_osc_write(pwrc, 0x1a57);
+	if (ret)
+		goto out;
+	ret = mt8377_rtc_osc_write(pwrc, 0x2b68);
+	if (ret)
+		goto out;
+	value = enable ? con | MT8377_RTC_ABB_EN : con & ~MT8377_RTC_ABB_EN;
+	ret = mt8377_rtc_osc_write(pwrc, value);
+	if (ret)
+		goto out;
+
+	ret = mt6323_pwrc_write(pwrc, RTC_BBPU, RTC_BBPU_KEY | MT8377_RTC_RELOAD | bbpu);
+	if (ret)
+		goto out;
+	ret = regmap_read(pwrc->regmap, MT8377_RTC_OSC32CON, &con);
+	if (!ret && con != value)
+		ret = -EIO;
+out:
+	raw_spin_unlock_irqrestore(&pwrc->lock, flags);
+	return ret;
+}
+
+static int mt8377_rtc_abb_prepare(struct clk_hw *hw)
+{
+	return mt8377_rtc_set_abb(container_of(hw, struct mt6323_pwrc, abb), true);
+}
+
+static void mt8377_rtc_abb_unprepare(struct clk_hw *hw)
+{
+	struct mt6323_pwrc *pwrc = container_of(hw, struct mt6323_pwrc, abb);
+	int ret;
+
+	ret = mt8377_rtc_set_abb(pwrc, false);
+	if (ret)
+		dev_err(pwrc->dev, "failed to disable ABB clock: %d\n", ret);
+}
+
+static int mt8377_rtc_abb_enabled(struct clk_hw *hw)
+{
+	struct mt6323_pwrc *pwrc = container_of(hw, struct mt6323_pwrc, abb);
+
+	return mt8377_rtc_output(pwrc, MT8377_RTC_OSC32CON, MT8377_RTC_ABB_EN,
+				  MT8377_RTC_ABB_EN);
+}
+
+static const struct clk_ops mt8377_rtc_abb_ops = {
+	.prepare = mt8377_rtc_abb_prepare,
+	.unprepare = mt8377_rtc_abb_unprepare,
+	.is_prepared = mt8377_rtc_abb_enabled,
+	.is_enabled = mt8377_rtc_abb_enabled,
 	.recalc_rate = mt8377_rtc_clock_rate,
 };
 
@@ -237,6 +371,9 @@ static int mt8377_rtc_register_clock(struct mt6323_pwrc *pwrc)
 		.ops = &mt8377_rtc_clock_ops,
 		.flags = CLK_IGNORE_UNUSED,
 	};
+	struct clk_hw_onecell_data *data;
+	struct device *dev = pwrc->dev;
+	u32 cells;
 	int ret;
 
 	if (!IS_ENABLED(CONFIG_COMMON_CLK))
@@ -245,7 +382,29 @@ static int mt8377_rtc_register_clock(struct mt6323_pwrc *pwrc)
 	ret = devm_clk_hw_register(pwrc->dev, &pwrc->clock);
 	if (ret)
 		return ret;
-	return devm_of_clk_add_hw_provider(pwrc->dev, of_clk_hw_simple_get, &pwrc->clock);
+	ret = of_property_read_u32(dev->of_node, "#clock-cells", &cells);
+	if (ret)
+		return ret;
+	if (!cells)
+		return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &pwrc->clock);
+	if (cells != 1)
+		return -EINVAL;
+
+	data = devm_kzalloc(dev, struct_size(data, hws, CLK_MT8377_RTC_NR_CLK), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	data->num = CLK_MT8377_RTC_NR_CLK;
+	data->hws[CLK_MT8377_RTC_GPIO] = &pwrc->clock;
+
+	init.name = "mt8377_abb_32k";
+	init.ops = &mt8377_rtc_abb_ops;
+	pwrc->abb.init = &init;
+	ret = devm_clk_hw_register(dev, &pwrc->abb);
+	if (ret)
+		return ret;
+	data->hws[CLK_MT8377_RTC_ABB] = &pwrc->abb;
+
+	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
 }
 
 static const unsigned int mt8377_rtc_time_regs[] = {
@@ -454,12 +613,90 @@ static int mt8377_rtc_register(struct mt6323_pwrc *pwrc)
 		ret = devm_device_init_wakeup(pwrc->dev);
 		if (ret)
 			return ret;
-		ret = devm_pm_set_wake_irq(pwrc->dev, irq);
-		if (ret)
-			return ret;
+		pwrc->rtc_irq = irq;
 	}
 	return devm_rtc_register_device(rtc);
 }
+
+static int mt8377_rtc_alarm_active(struct mt6323_pwrc *pwrc)
+{
+	unsigned long flags;
+	unsigned int irqen;
+	int ret;
+
+	raw_spin_lock_irqsave(&pwrc->lock, flags);
+	ret = regmap_read(pwrc->regmap, MT8377_RTC_IRQ_EN, &irqen);
+	raw_spin_unlock_irqrestore(&pwrc->lock, flags);
+
+	return ret ?: !!(irqen & RTC_IRQ_EN_AL);
+}
+
+/*
+ * The AP sleep controller derives its event mask from armed interrupts.
+ * An idle RTC cannot wake it. Wait until alarmtimer has programmed any
+ * pending wake alarms in the regular suspend phase, then arm the IRQ.
+ */
+static int mt8377_rtc_suspend_late(struct device *dev)
+{
+	struct mt6323_pwrc *pwrc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pwrc->rtc_irq || !device_may_wakeup(dev))
+		return 0;
+	if (pwrc->wake_armed)
+		return -EBUSY;
+
+	ret = mt8377_rtc_alarm_active(pwrc);
+	if (ret <= 0)
+		return ret;
+
+	ret = enable_irq_wake(pwrc->rtc_irq);
+	if (!ret)
+		pwrc->wake_armed = true;
+
+	return ret;
+}
+
+/*
+ * The one-shot can expire between enable_irq_wake() and suspension of
+ * the IRQ handler. In that case the wake IRQ may be armed with no alarm
+ * behind it. Never read IRQ_STA here, as that acknowledges pending events.
+ */
+static int mt8377_rtc_suspend_noirq(struct device *dev)
+{
+	struct mt6323_pwrc *pwrc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pwrc->wake_armed)
+		return 0;
+
+	ret = mt8377_rtc_alarm_active(pwrc);
+	if (ret < 0)
+		return ret;
+
+	return ret ? 0 : -ETIME;
+}
+
+static int mt8377_rtc_resume_early(struct device *dev)
+{
+	struct mt6323_pwrc *pwrc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pwrc->wake_armed)
+		return 0;
+
+	ret = disable_irq_wake(pwrc->rtc_irq);
+	if (!ret)
+		pwrc->wake_armed = false;
+
+	return ret;
+}
+
+static const struct dev_pm_ops mt6323_pwrc_pm_ops = {
+	.suspend_late = mt8377_rtc_suspend_late,
+	.suspend_noirq = mt8377_rtc_suspend_noirq,
+	.resume_early = mt8377_rtc_resume_early,
+};
 
 static int mt6323_pwrc_probe(struct platform_device *pdev)
 {
@@ -532,6 +769,7 @@ static struct platform_driver mt6323_pwrc_driver = {
 	.driver         = {
 		.name   = "mt6323-pwrc",
 		.of_match_table = mt6323_pwrc_dt_match,
+		.pm = pm_sleep_ptr(&mt6323_pwrc_pm_ops),
 	},
 };
 

@@ -2289,6 +2289,16 @@ out_unlock:
 }
 EXPORT_SYMBOL_GPL(iommu_attach_device);
 
+/**
+ * iommu_deferred_attach - Finish a deferred DMA domain attachment
+ * @dev: device whose previous DMA activity has been stopped
+ * @domain: current DMA domain of @dev
+ *
+ * A driver taking over a running device from firmware can do this in probe
+ * before permitting concurrent DMA mappings. The first attachment may sleep.
+ *
+ * Return: 0 if attached or no attachment is pending, otherwise a negative error.
+ */
 int iommu_deferred_attach(struct device *dev, struct iommu_domain *domain)
 {
 	struct group_device *gdev;
@@ -2318,6 +2328,7 @@ int iommu_deferred_attach(struct device *dev, struct iommu_domain *domain)
 		return -EBUSY;
 	return __iommu_attach_device(domain, dev, NULL);
 }
+EXPORT_SYMBOL_GPL(iommu_deferred_attach);
 
 void iommu_detach_device(struct iommu_domain *domain, struct device *dev)
 {

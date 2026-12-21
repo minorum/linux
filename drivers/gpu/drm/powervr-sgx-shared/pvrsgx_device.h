@@ -20,6 +20,7 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 
+#include "../powervr-sgx-load.h"
 #include "pvrsgx_cache.h"
 #include "pvrsgx_core.h"
 #include "pvrsgx_hw.h"
@@ -157,7 +158,9 @@ struct pvrsgx_device {
 
 	/** @of_self_managed: The GPU node describes clocks or a power domain. */
 	bool of_self_managed;
-	/* Empty-root checkpoint ownership after an unverified restore. */
+	/* A finite CCB and a subsequent transfer can own two distinct roots. */
+	void *sgx531_ccb_root;
+	dma_addr_t sgx531_ccb_dma;
 	void *sgx531_retained_root;
 	struct sgx531_recovery_test *sgx531_recovery;
 	bool sgx531_clock_test_retained;
@@ -166,9 +169,18 @@ struct pvrsgx_device {
 	void *sgx531_replay_root;
 	dma_addr_t sgx531_replay_dma;
 	struct drm_gem_dma_object *sgx531_replay_target;
-	struct drm_gem_dma_object *sgx531_retained_targets[2];
+	struct drm_gem_dma_object *sgx531_retained_target;
+	u8 sgx531_fill_slots;
 	bool sgx531_first_fill_done;
 	struct mutex sgx531_submit_lock;
+	/** @sgx531_load: Confirmed render intervals since the last sample. */
+	struct sgx_load sgx531_load;
+	/** @sgx531_unconfirmed: A published render lacks a validated receipt. */
+	bool sgx531_unconfirmed;
+	/** @clk_lock: Serializes OF clocks, synchronous SGX531 jobs and devfreq. */
+	struct mutex clk_lock;
+	/** @rst: Optional external GPU reset, checked before register access. */
+	struct reset_control *rst;
 	/** @clks: Clocks described by the GPU node, if any. */
 	struct clk_bulk_data *clks;
 	/** @num_clks: Number of clocks described by the GPU node. */
@@ -357,6 +369,14 @@ struct pvrsgx_device {
 	void (*test_wr)(struct pvrsgx_device *sdev, u32 reg, u32 val);
 #endif
 };
+
+/* These bindings retain power and bypass the normal job and PM setup. */
+static inline bool pvrsgx_sgx531_retained(const struct pvrsgx_device *sdev)
+{
+	return sdev->sgx531_retained_root || sdev->sgx531_ccb_root ||
+	       sdev->sgx531_replay_root || sdev->sgx531_recovery ||
+	       sdev->sgx531_clock_test_retained;
+}
 
 #define to_pvrsgx_device(drm) container_of_const(drm, struct pvrsgx_device, base)
 

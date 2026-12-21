@@ -13,6 +13,19 @@ config DRM_MEDIATEK_MT8377
 	help
 	  Native KMS support for the MT8377 DPI framebuffer-fetch engine.
 
+config DRM_MEDIATEK_MT8377_M4U_TEST
+	bool "Qualify MT8377 DPI scanout and bandwidth through the M4U"
+	depends on DRM_MEDIATEK_MT8377=y && MTK_IOMMU_MT8377_SELFTEST
+	help
+	  On the physical path, allow a stopped DPI controller to fetch
+	  the first framebuffer page twice. With DMA translation, allow
+	  a separate IOVA with an unmapped final page to test translation
+	  fault delivery and recovery using a read-only display fetch.
+	  A separate switch compares peak bandwidth requests on the same
+	  RGB565 framebuffer without altering the pixel or memory clock.
+	  Use only in an isolated RAM test with one pinned framebuffer.
+	  If unsure, say N here.
+
 config DRM_MEDIATEK
 	tristate "DRM Support for Mediatek SoCs"
 	depends on DRM

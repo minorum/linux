@@ -144,6 +144,7 @@ struct musb_io;
  */
 struct musb_platform_ops {
 
+#define MUSB_G_DISCONNECT_ON_SUSPEND BIT(10)
 #define MUSB_G_NO_SKB_RESERVE	BIT(9)
 #define MUSB_DA8XX		BIT(8)
 #define MUSB_PRESERVE_SESSION	BIT(7)
@@ -400,6 +401,7 @@ struct musb {
 	unsigned		set_address:1;
 	unsigned		test_mode:1;
 	unsigned		softconnect:1;
+	unsigned		reconnect_on_resume:1;
 
 	unsigned		flush_irq_work:1;
 

@@ -38,6 +38,8 @@ enum mtk_reset_version {
  * @rst_idx_map:Pointer to an array containing ids if input argument is index.
  *		This array is not necessary if our input argument does not mean index.
  * @rst_idx_map_nr: Quantity of reset index map.
+ * @rst_status_ofs: Optional registers for verifying reset state after writes.
+ * @need_runtime_pm: Access these banks only while a consumer powers the block.
  */
 struct mtk_clk_rst_desc {
 	enum mtk_reset_version version;
@@ -45,6 +47,8 @@ struct mtk_clk_rst_desc {
 	u32 rst_bank_nr;
 	u16 *rst_idx_map;
 	u32 rst_idx_map_nr;
+	const u16 *rst_status_ofs;
+	bool need_runtime_pm;
 };
 
 /**

@@ -3,11 +3,9 @@
 #include <linux/mmc/card.h>
 #include <linux/mmc/sdio_func.h>
 #include <linux/module.h>
-#include <linux/pm.h>
+#include <linux/pm_runtime.h>
 
 #include "runtime.h"
-
-static void mt6628_remove(struct sdio_func *func);
 
 void mt6628_hw_stop(struct mt6628_dev *dev)
 {
@@ -107,10 +105,20 @@ static int mt6628_probe(struct sdio_func *func,
 		sdio_set_drvdata(func, NULL);
 		return dev_err_probe(&func->dev, ret, "hardware startup failed\n");
 	}
+	/* The SDIO core enables function PM only on power-switchable cards. */
+	dev->can_power_off = pm_runtime_enabled(&func->dev);
 	ret = mt6628_radio_register(dev);
 	if (ret) {
-		mt6628_remove(func);
+		mt6628_hw_stop(dev);
+		sdio_set_drvdata(func, NULL);
 		return dev_err_probe(&func->dev, ret, "radio registration failed\n");
+	}
+	if (dev->can_power_off) {
+		/* Avoid reloading firmware across short interface restarts. */
+		pm_runtime_set_autosuspend_delay(&func->dev, 3000);
+		pm_runtime_use_autosuspend(&func->dev);
+		/* Drop the reference acquired in sdio_bus_probe(). */
+		pm_runtime_put_autosuspend(&func->dev);
 	}
 	dev_info(&func->dev, "firmware %04x peer %04x; native mac80211 station\n",
 		 dev->info.firmware_version, dev->info.peer_version);
@@ -122,10 +130,34 @@ static void mt6628_remove(struct sdio_func *func)
 	struct mt6628_dev *dev = sdio_get_drvdata(func);
 
 	if (dev) {
+		if (dev->can_power_off) {
+			/* sdio_bus_remove() has resumed the function. */
+			pm_runtime_get_noresume(&func->dev);
+			pm_runtime_dont_use_autosuspend(&func->dev);
+		}
 		mt6628_radio_unregister(dev);
-		mt6628_hw_stop(dev);
+		if (dev->initialized)
+			mt6628_hw_stop(dev);
 	}
 	sdio_set_drvdata(func, NULL);
+}
+
+static int mt6628_runtime_suspend(struct device *device)
+{
+	struct mt6628_dev *dev = sdio_get_drvdata(dev_to_sdio_func(device));
+
+	/* Release the in-band interrupt before MMC removes card power. */
+	if (dev && dev->initialized)
+		mt6628_hw_stop(dev);
+	return 0;
+}
+
+static int mt6628_runtime_resume(struct device *device)
+{
+	struct mt6628_dev *dev = sdio_get_drvdata(dev_to_sdio_func(device));
+
+	/* The first SDIO bus resume precedes our probe. */
+	return dev ? mt6628_hw_start(dev) : 0;
 }
 
 static int mt6628_suspend(struct device *device)
@@ -133,19 +165,24 @@ static int mt6628_suspend(struct device *device)
 	struct mt6628_dev *dev = sdio_get_drvdata(dev_to_sdio_func(device));
 
 	/* The wiphy child has quiesced before MMC powers the card off. */
-	mt6628_hw_stop(dev);
-	return 0;
+	if (dev->can_power_off)
+		return pm_runtime_force_suspend(device);
+	return mt6628_runtime_suspend(device);
 }
 
 static int mt6628_resume(struct device *device)
 {
 	struct mt6628_dev *dev = sdio_get_drvdata(dev_to_sdio_func(device));
 
-	/* Restore the firmware before the wiphy child resumes. */
-	return mt6628_hw_start(dev);
+	if (dev->can_power_off)
+		return pm_runtime_force_resume(device);
+	return mt6628_runtime_resume(device);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(mt6628_pm_ops, mt6628_suspend, mt6628_resume);
+static const struct dev_pm_ops mt6628_pm_ops = {
+	RUNTIME_PM_OPS(mt6628_runtime_suspend, mt6628_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(mt6628_suspend, mt6628_resume)
+};
 
 static const struct sdio_device_id mt6628_ids[] = {
 	{ SDIO_DEVICE(0x037a, 0x6628) },

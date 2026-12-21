@@ -356,13 +356,15 @@ static void mt8377_usb_save_current(struct mt8377_usb_phy *usb)
 static int mt8377_usb_power_on(struct phy *phy)
 {
 	struct mt8377_usb_phy *usb = phy_get_drvdata(phy);
-	unsigned long flags;
+	unsigned long flags, rate;
 	bool bus_on = false;
 	int ret, cleanup;
 
 	if (usb->failed)
 		return -EIO;
-	if (clk_get_rate(usb->bus) != 61000000)
+	/* Older DTs passed the PLL itself and relied on an open 48 MHz tap. */
+	rate = clk_get_rate(usb->upll);
+	if ((rate != 48000000 && rate != 624000000) || clk_get_rate(usb->bus) != 61440000)
 		return -EINVAL;
 	ret = clk_prepare_enable(usb->upll);
 	if (ret)

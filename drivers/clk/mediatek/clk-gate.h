@@ -15,6 +15,7 @@ struct clk_ops;
 struct device;
 struct device_node;
 
+extern const struct clk_ops mtk_clk_gate_ops_readonly;
 extern const struct clk_ops mtk_clk_gate_ops_setclr;
 extern const struct clk_ops mtk_clk_gate_ops_setclr_inv;
 extern const struct clk_ops mtk_clk_gate_ops_no_setclr;

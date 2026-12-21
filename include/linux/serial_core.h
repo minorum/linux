@@ -857,6 +857,22 @@ struct uart_state {
 #define WAKEUP_CHARS		256
 
 /**
+ * uart_detach_xmit_buf - take ownership of the transmit page
+ * @port: TTY port whose transmitter is being shut down
+ *
+ * Called under the UART port lock. Detach the FIFO at the same time so
+ * writers cannot reuse a page still accessible to a failed DMA channel.
+ */
+static inline u8 *uart_detach_xmit_buf(struct tty_port *port)
+{
+	u8 *buf = port->xmit_buf;
+
+	port->xmit_buf = NULL;
+	INIT_KFIFO(port->xmit_fifo);
+	return buf;
+}
+
+/**
  * uart_xmit_advance - Advance xmit buffer and account Tx'ed chars
  * @up: uart_port structure describing the port
  * @chars: number of characters sent

@@ -21,10 +21,12 @@
 #include <dt-bindings/reset/mt8188-resets.h>
 #include <dt-bindings/reset/mt8192-resets.h>
 #include <dt-bindings/reset/mt8195-resets.h>
+#include <dt-bindings/reset/mediatek,mt8377-resets.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -65,6 +67,7 @@
 
 #define WDT_SWSYSRST		0x18U
 #define WDT_SWSYS_RST_KEY	0x88000000
+#define MT8377_SWSYS_RST_KEY	0x1500
 
 #define WDT_SWSYSRST_EN		0xfc
 
@@ -78,6 +81,16 @@
 
 static bool nowayout = WATCHDOG_NOWAYOUT;
 static unsigned int timeout;
+static bool early_enable;
+module_param(early_enable, bool, 0444);
+MODULE_PARM_DESC(early_enable, "Start the watchdog at probe and hand it to the core");
+
+#ifdef CONFIG_PM_SLEEP_DEBUG
+/* Keep a userspace-armed watchdog running over a bounded sleep test. */
+static bool suspend_guard;
+module_param(suspend_guard, bool, 0600);
+MODULE_PARM_DESC(suspend_guard, "Keep an active watchdog running in suspend");
+#endif
 
 struct mtk_wdt_dev {
 	struct watchdog_device wdt_dev;
@@ -100,6 +113,7 @@ struct mtk_wdt_data {
 };
 
 static const struct mtk_wdt_data mt8377_data = {
+	.toprgu_sw_rst_num = MT8377_TOPRGU_RST_NR,
 	.legacy_regs = true,
 };
 
@@ -246,6 +260,38 @@ static void toprgu_reset_sw_en_unlocked(struct mtk_wdt_dev *data,
 	writel(tmp, data->wdt_base + WDT_SWSYSRST_EN);
 }
 
+/*
+ * The first generation has a 16-bit, keyed register. MM1 and MM2
+ * share it with the modem reset, which is not an AP reset consumer.
+ */
+static int mt8377_toprgu_status(struct reset_controller_dev *rcdev,
+				unsigned long id)
+{
+	struct mtk_wdt_dev *data = container_of(rcdev, struct mtk_wdt_dev, rcdev);
+
+	if (id >= MT8377_TOPRGU_RST_NR)
+		return -EINVAL;
+	return !!(readw(data->wdt_base + WDT_SWSYSRST) & BIT(id));
+}
+
+static int mt8377_toprgu_update(struct mtk_wdt_dev *data, unsigned long id, bool assert)
+{
+	void __iomem *reg = data->wdt_base + WDT_SWSYSRST;
+	u16 value;
+
+	if (id >= MT8377_TOPRGU_RST_NR)
+		return -EINVAL;
+
+	guard(spinlock_irqsave)(&data->lock);
+	value = readw(reg) & GENMASK(7, 0);
+	if (!!(value & BIT(id)) == assert)
+		return 0;
+
+	value ^= BIT(id);
+	writew(MT8377_SWSYS_RST_KEY | value, reg);
+	return (readw(reg) ^ value) & BIT(id) ? -EIO : 0;
+}
+
 static int toprgu_reset_update(struct reset_controller_dev *rcdev,
 			       unsigned long id, bool assert)
 {
@@ -253,6 +299,9 @@ static int toprgu_reset_update(struct reset_controller_dev *rcdev,
 	unsigned long flags;
 	struct mtk_wdt_dev *data =
 		 container_of(rcdev, struct mtk_wdt_dev, rcdev);
+
+	if (data->legacy_regs)
+		return mt8377_toprgu_update(data, id, assert);
 
 	if (data->toprgu_sw_rst_tb) {
 		if (id >= data->toprgu_sw_rst_num) {
@@ -314,6 +363,13 @@ static const struct reset_control_ops toprgu_reset_ops = {
 	.reset = toprgu_reset,
 };
 
+/* No minimum pulse width is specified for the legacy level controls. */
+static const struct reset_control_ops mt8377_toprgu_ops = {
+	.assert = toprgu_reset_assert,
+	.deassert = toprgu_reset_deassert,
+	.status = mt8377_toprgu_status,
+};
+
 static int toprgu_register_reset_controller(struct platform_device *pdev,
 					    int rst_num)
 {
@@ -322,7 +378,7 @@ static int toprgu_register_reset_controller(struct platform_device *pdev,
 
 	mtk_wdt->rcdev.owner = THIS_MODULE;
 	mtk_wdt->rcdev.nr_resets = rst_num;
-	mtk_wdt->rcdev.ops = &toprgu_reset_ops;
+	mtk_wdt->rcdev.ops = mtk_wdt->legacy_regs ? &mt8377_toprgu_ops : &toprgu_reset_ops;
 	mtk_wdt->rcdev.of_node = pdev->dev.of_node;
 	ret = devm_reset_controller_register(&pdev->dev, &mtk_wdt->rcdev);
 	if (ret != 0)
@@ -477,6 +533,30 @@ static void mtk_wdt_init(struct watchdog_device *wdt_dev)
 	}
 }
 
+/* Leave a watchdog started by firmware under its existing policy. */
+static int mtk_wdt_early_start(struct watchdog_device *wdd)
+{
+	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdd);
+	u32 mode;
+	int ret;
+
+	if (!early_enable || watchdog_hw_running(wdd))
+		return 0;
+
+	ret = mtk_wdt_start(wdd);
+	if (ret)
+		return ret;
+
+	/* MT8377 can return the previous mode immediately after the write. */
+	ret = read_poll_timeout(mtk_wdt_read_mode, mode, mode & WDT_MODE_EN,
+				10, 1000, false, mtk_wdt);
+	if (ret)
+		return ret;
+
+	set_bit(WDOG_HW_RUNNING, &wdd->status);
+	return 1;
+}
+
 static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
 				  unsigned int timeout)
 {
@@ -581,7 +661,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct mtk_wdt_dev *mtk_wdt;
 	const struct mtk_wdt_data *wdt_data;
-	int err, irq;
+	int err, irq, started;
 
 	mtk_wdt = devm_kzalloc_obj(dev, *mtk_wdt);
 	if (!mtk_wdt)
@@ -636,7 +716,8 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->reset_by_toprgu =
 		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
 
-	if (wdt_data && wdt_data->toprgu_sw_rst_num) {
+	if (wdt_data && wdt_data->toprgu_sw_rst_num &&
+	    (!mtk_wdt->legacy_regs || of_property_present(dev->of_node, "#reset-cells"))) {
 		mtk_wdt->toprgu_sw_rst_num = wdt_data->toprgu_sw_rst_num;
 		mtk_wdt->toprgu_sw_rst_tb = wdt_data->toprgu_sw_rst_tb;
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
@@ -648,11 +729,14 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	}
 
 	mtk_wdt_init(&mtk_wdt->wdt_dev);
+	started = mtk_wdt_early_start(&mtk_wdt->wdt_dev);
+	if (started < 0)
+		return started;
 
 	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
 	err = devm_watchdog_register_device(dev, &mtk_wdt->wdt_dev);
 	if (unlikely(err))
-		return err;
+		goto stop;
 
 	if (irq > 0)
 		enable_irq(irq);
@@ -661,15 +745,26 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 		 mtk_wdt->wdt_dev.timeout, nowayout);
 
 	return 0;
+
+stop:
+	if (started)
+		mtk_wdt_stop(&mtk_wdt->wdt_dev);
+	return err;
 }
 
 static int mtk_wdt_suspend(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&mtk_wdt->wdt_dev) ||
-	    watchdog_hw_running(&mtk_wdt->wdt_dev))
-		mtk_wdt_stop(&mtk_wdt->wdt_dev);
+	if (!watchdog_active(&mtk_wdt->wdt_dev) &&
+	    !watchdog_hw_running(&mtk_wdt->wdt_dev))
+		return 0;
+
+#ifdef CONFIG_PM_SLEEP_DEBUG
+	if (READ_ONCE(suspend_guard))
+		return mtk_wdt_ping(&mtk_wdt->wdt_dev);
+#endif
+	mtk_wdt_stop(&mtk_wdt->wdt_dev);
 
 	return 0;
 }

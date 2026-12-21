@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/auxiliary_bus.h>
 #include <linux/crc16.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
@@ -16,6 +17,7 @@
 #include <linux/regmap.h>
 #include <linux/serdev.h>
 #include <linux/sizes.h>
+#include <linux/soc/mediatek/mt6628.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -27,6 +29,8 @@
 #include "pwrseq.h"
 
 #define MT6628_STP_MAX 2048
+#define MT6628_STP_BT	0x00
+#define MT6628_STP_WMT	0x40
 
 struct mt6628_stp {
 	u8 data[MT6628_STP_MAX + 6];
@@ -38,18 +42,20 @@ struct mt6628_stp {
 	bool pending;
 };
 
-static int mt6628_stp_tx(struct mt6628_stp *stp, const u8 *data,
+static int mt6628_stp_tx(struct mt6628_stp *stp, u8 type, const u8 *data,
 			 size_t length, u8 *wire, size_t capacity)
 {
 	u16 crc;
 
 	if (!length || length > MT6628_STP_MAX || capacity < length + 6)
 		return -EMSGSIZE;
+	if (type != MT6628_STP_WMT && (type != MT6628_STP_BT || !stp->full))
+		return -EINVAL;
 	if (stp->pending)
 		return -EBUSY;
 
 	wire[0] = 0x80;
-	wire[1] = 0x40 | (length >> 8);
+	wire[1] = type | (length >> 8);
 	wire[2] = length;
 	wire[3] = 0;
 	crc = 0;
@@ -74,7 +80,7 @@ static void mt6628_stp_ack(struct mt6628_stp *stp, u8 *wire)
 
 static int mt6628_stp_rx(struct mt6628_stp *stp, u8 byte)
 {
-	u8 ack, seq;
+	u8 ack, seq, type;
 	size_t size;
 
 	if (stp->used >= sizeof(stp->data))
@@ -95,9 +101,13 @@ static int mt6628_stp_rx(struct mt6628_stp *stp, u8 byte)
 		stp->length = (stp->data[1] & 0xf) << 8 | stp->data[2];
 		if (stp->length > MT6628_STP_MAX)
 			return -EMSGSIZE;
-		if (stp->length ? (stp->data[1] & 0xf0) != 0x40 :
-		    (!stp->full || stp->data[1] || (stp->data[0] & 0x38)))
+		type = stp->data[1] & 0xf0;
+		if (stp->length) {
+			if (type != MT6628_STP_WMT && (type != MT6628_STP_BT || !stp->full))
+				return -EPROTO;
+		} else if (!stp->full || stp->data[1] || (stp->data[0] & 0x38)) {
 			return -EPROTO;
+		}
 		if (stp->data[3] != (stp->full ?
 		    (u8)(stp->data[0] + stp->data[1] + stp->data[2]) : 0)) {
 			/* A bad standalone ACK must not change the sequence state. */
@@ -136,6 +146,9 @@ static int mt6628_stp_rx(struct mt6628_stp *stp, u8 byte)
 
 struct mt6628 {
 	struct mmc_pwrseq pwrseq;
+	struct auxiliary_device *bt_dev;
+	struct mt6628_bt_client *bt;
+	bool mmc_active;
 	struct serdev_device *serdev;
 	struct clk *rtc;
 	struct gpio_desc *reset;
@@ -212,7 +225,10 @@ static size_t mt6628_receive(struct serdev_device *serdev, const u8 *data,
 		}
 		if (ctx->stp.full && (ret == 1 || ret == 3))
 			schedule_work(&ctx->ack_work);
-		if (ret == 1 && ctx->waiting) {
+		if (ret == 1 && (ctx->stp.data[1] & 0xf0) == MT6628_STP_BT) {
+			if (ctx->bt)
+				ctx->bt->receive(ctx->bt, ctx->stp.data + 4, ctx->stp.length);
+		} else if (ret == 1 && ctx->waiting && ctx->expected) {
 			if (ctx->stp.length > ctx->expected - ctx->event_len) {
 				ctx->rx_error = -EMSGSIZE;
 				break;
@@ -232,15 +248,16 @@ unlock:
 	return count;
 }
 
-static int mt6628_exchange(struct mt6628 *ctx, const u8 *command,
-			   size_t command_len, u8 *event, size_t event_len,
-			   bool raw)
+static int mt6628_transaction(struct mt6628 *ctx, u8 type, const u8 *command,
+			      size_t command_len, u8 *event, size_t event_len,
+			      bool raw)
 {
 	unsigned int attempt;
 	int length, written, ret;
 	bool retry;
 
-	if (!event_len || event_len > sizeof(ctx->event))
+	/* BT sends complete on STP ACK. HCI responses arrive independently. */
+	if ((type == MT6628_STP_WMT && !event_len) || event_len > sizeof(ctx->event))
 		return -EMSGSIZE;
 	mutex_lock(&ctx->rx_lock);
 	if (ctx->stopping || ctx->rx_error || ctx->waiting) {
@@ -255,7 +272,7 @@ static int mt6628_exchange(struct mt6628 *ctx, const u8 *command,
 		ctx->wire[0] = 0xff;
 		length = 1;
 	} else {
-		length = mt6628_stp_tx(&ctx->stp, command, command_len,
+		length = mt6628_stp_tx(&ctx->stp, type, command, command_len,
 				       ctx->wire, sizeof(ctx->wire));
 		if (length < 0) {
 			ret = length;
@@ -292,13 +309,21 @@ static int mt6628_exchange(struct mt6628 *ctx, const u8 *command,
 	ctx->waiting = false;
 	if (!ret && ctx->rx_error)
 		ret = ctx->rx_error;
-	if (!ret)
-		memcpy(event, ctx->event, event_len);
-	else
+	if (ret)
 		ctx->rx_error = ret;
+	else if (event_len)
+		memcpy(event, ctx->event, event_len);
 unlock:
 	mutex_unlock(&ctx->rx_lock);
 	return ret;
+}
+
+static int mt6628_exchange(struct mt6628 *ctx, const u8 *command,
+			   size_t command_len, u8 *event, size_t event_len,
+			   bool raw)
+{
+	return mt6628_transaction(ctx, MT6628_STP_WMT, command, command_len,
+				  event, event_len, raw);
 }
 
 static int mt6628_set_baud(struct mt6628 *ctx, unsigned int baud)
@@ -607,8 +632,9 @@ static int mt6628_power_on(struct mt6628 *ctx)
 	mutex_lock(&ctx->rx_lock);
 	ret = ctx->rx_error;
 	mutex_unlock(&ctx->rx_lock);
-	if (ctx->powered && !ret)
-		return 0;
+	/* Never recover the transport by resetting another active function. */
+	if (ctx->powered && (!ret || ctx->bt || ctx->mmc_active))
+		return ret;
 	ret = mt6628_power_off(ctx);
 	if (ret)
 		return ret;
@@ -686,6 +712,8 @@ static void mt6628_pre_power_on(struct mmc_host *host)
 
 	mutex_lock(&ctx->lock);
 	ret = mt6628_power_on(ctx);
+	if (!ret)
+		ctx->mmc_active = true;
 	mutex_unlock(&ctx->lock);
 	if (ret)
 		dev_err(&ctx->serdev->dev, "bootstrap failed: %d\n", ret);
@@ -696,7 +724,9 @@ static void mt6628_mmc_power_off(struct mmc_host *host)
 	struct mt6628 *ctx = container_of(host->pwrseq, struct mt6628, pwrseq);
 
 	mutex_lock(&ctx->lock);
-	mt6628_power_off(ctx);
+	ctx->mmc_active = false;
+	if (!ctx->bt)
+		mt6628_power_off(ctx);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -718,6 +748,8 @@ static void mt6628_remove(struct serdev_device *serdev)
 {
 	struct mt6628 *ctx = serdev_device_get_drvdata(serdev);
 
+	if (ctx->bt_dev)
+		auxiliary_device_destroy(ctx->bt_dev);
 	mmc_pwrseq_unregister(&ctx->pwrseq);
 	mt6628_shutdown(serdev);
 	serdev_device_set_client_ops(serdev, NULL);
@@ -771,6 +803,70 @@ static const struct regmap_config mt6628_regmap_config = {
 	.cache_type = REGCACHE_NONE,
 	.can_sleep = true,
 };
+
+static int mt6628_bt_function(struct mt6628 *ctx, bool enable)
+{
+	const u8 cmd[] = { 1, 6, 2, 0, 0, enable };
+	static const u8 event[] = { 2, 6, 1, 0, 0 };
+
+	return mt6628_command(ctx, cmd, sizeof(cmd), event, sizeof(event));
+}
+
+int mt6628_bt_open(struct mt6628 *ctx, struct mt6628_bt_client *client)
+{
+	int ret;
+
+	guard(mutex)(&ctx->lock);
+	if (ctx->bt)
+		return -EBUSY;
+
+	ret = mt6628_power_on(ctx);
+	if (ret)
+		return ret;
+
+	ret = mt6628_bt_function(ctx, true);
+	if (ret) {
+		if (!ctx->mmc_active)
+			mt6628_power_off(ctx);
+		return ret;
+	}
+
+	guard(mutex)(&ctx->rx_lock);
+	ctx->bt = client;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6628_bt_open);
+
+int mt6628_bt_send(struct mt6628 *ctx, struct mt6628_bt_client *client,
+		   const u8 *data, size_t count)
+{
+	guard(mutex)(&ctx->lock);
+	if (client != ctx->bt || !ctx->powered)
+		return -EHOSTDOWN;
+
+	return mt6628_transaction(ctx, MT6628_STP_BT, data, count, NULL, 0, false);
+}
+EXPORT_SYMBOL_GPL(mt6628_bt_send);
+
+int mt6628_bt_close(struct mt6628 *ctx, struct mt6628_bt_client *client)
+{
+	int ret, off = 0;
+
+	guard(mutex)(&ctx->lock);
+	if (ctx->bt != client)
+		return -ENODEV;
+
+	/* Exclude any receive callback before giving back the client. */
+	scoped_guard(mutex, &ctx->rx_lock)
+		ctx->bt = NULL;
+
+	ret = ctx->powered ? mt6628_bt_function(ctx, false) : 0;
+	if (!ctx->mmc_active)
+		off = mt6628_power_off(ctx);
+
+	return ret ?: off;
+}
+EXPORT_SYMBOL_GPL(mt6628_bt_close);
 
 static int mt6628_probe(struct serdev_device *serdev)
 {
@@ -853,6 +949,12 @@ static int mt6628_probe(struct serdev_device *serdev)
 	ret = mmc_pwrseq_register(&ctx->pwrseq);
 	if (ret)
 		goto off;
+	if (IS_ENABLED(CONFIG_BT_MT6628)) {
+		ctx->bt_dev = auxiliary_device_create(dev, KBUILD_MODNAME, "bt", ctx,
+						      serdev->ctrl->nr);
+		if (!ctx->bt_dev)
+			dev_warn(dev, "Cannot register Bluetooth transport\n");
+	}
 	dev_info(dev, "MT6628 hw %#x ROM %#x bootstrap ready\n",
 		 ctx->hw_version, ctx->rom_version);
 	return 0;

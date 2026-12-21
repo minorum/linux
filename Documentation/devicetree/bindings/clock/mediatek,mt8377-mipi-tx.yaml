@@ -10,7 +10,9 @@ maintainers:
   - Michal Andrzejczak <mit.mis@gmail.com>
 
 description:
-  The MIPI TX block contains the PLL used as the DPI pixel-clock source.
+  The MIPI TX block contains the PLL shared by the DPI pixel path and
+  the DSI PHY byte clock. The clock specifier refers to the PLL output.
+  The infrastructure controller distributes the divided PHY clock.
 
 properties:
   compatible:

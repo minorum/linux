@@ -19,6 +19,7 @@
 #include <linux/reset.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <soc/mediatek/smi.h>
+#include <soc/mediatek/mt8377-bus.h>
 #include <dt-bindings/memory/mt2701-larb-port.h>
 #include <dt-bindings/memory/mtk-memory-port.h>
 
@@ -104,10 +105,32 @@ struct mtk_smi_reg_pair {
 };
 
 enum mtk_smi_type {
+	MTK_SMI_MT8377,
 	MTK_SMI_GEN1,
 	MTK_SMI_GEN2,		/* gen2 smi common */
 	MTK_SMI_GEN2_SUB_COMM,	/* gen2 smi sub common */
 };
+
+/* The MT8377 arbiter must have all full-rate paths up before its half-rate gate. */
+static const char * const mt8377_larb_clks[] = { "smi", "smi-half" };
+static const char * const mt8377_larb2_clks[] = {
+	"acp", "bus", "smi", "acp-emi", "smi-half",
+};
+
+#define MT8377_SMI_LARB_CON		0x010
+#define MT8377_SMI_LARB_CON_SET		0x014
+#define MT8377_SMI_LARB_DCM		BIT(11)
+#define MT8377_SMI_MMUEN0		0x200
+#define MT8377_SMI_MMUEN1		0x204
+#define MT8377_SMI_MMU_INV		0x804
+#define MT8377_SMI_MMU_INV_ALL		BIT(1)
+#define MT8377_SMI_MMU_INV_RANGE	BIT(0)
+#define MT8377_SMI_MMU_START		0x808
+#define MT8377_SMI_MMU_END		0x80c
+
+#define MT8377_SMI_L1ARB(n)		(0xa04 + 4 * (n))
+#define MT8377_SMI_BW_ENABLE		BIT(8)
+#define MT8377_SMI_BW_GRANTS		128
 
 /* larbs: Require apb/smi clocks while gals is optional. */
 static const char * const mtk_smi_larb_clks[] = {"apb", "smi", "gals"};
@@ -119,9 +142,9 @@ static const char * const mtk_smi_larb_clks[] = {"apb", "smi", "gals"};
  * sub common: Require apb/smi/gals0 clocks in has_gals case. Otherwise, only apb/smi are required.
  */
 static const char * const mtk_smi_common_clks[] = {"apb", "smi", "gals0", "gals1"};
-#define MTK_SMI_CLK_NR_MAX		ARRAY_SIZE(mtk_smi_common_clks)
+#define MTK_SMI_CLK_NR_MAX		ARRAY_SIZE(mt8377_larb2_clks)
 #define MTK_SMI_COM_REQ_CLK_NR		2
-#define MTK_SMI_COM_GALS_REQ_CLK_NR	MTK_SMI_CLK_NR_MAX
+#define MTK_SMI_COM_GALS_REQ_CLK_NR	ARRAY_SIZE(mtk_smi_common_clks)
 #define MTK_SMI_SUB_COM_GALS_REQ_CLK_NR 3
 
 struct mtk_smi_common_plat {
@@ -142,6 +165,8 @@ struct mtk_smi_larb_gen {
 };
 
 struct mtk_smi {
+	struct mt8377_pmu		*pmu;
+	u32				bw_filter[4];
 	struct device			*dev;
 	unsigned int			clk_num;
 	struct clk_bulk_data		clks[MTK_SMI_CLK_NR_MAX];
@@ -536,6 +561,186 @@ static const u8 mtk_smi_larb_clamp_port_mt8188[MTK_LARB_NR_MAX] = {
 	[20]	= BIT(3), /* larb17b */
 };
 
+static int mt8377_smi_larb_dcm(void __iomem *base)
+{
+	u32 con = readl(base + MT8377_SMI_LARB_CON);
+
+	if (con & MT8377_SMI_LARB_DCM)
+		return 0;
+
+	/* CON_SET only changes the requested bits. Leave arbitration alone. */
+	writel(MT8377_SMI_LARB_DCM, base + MT8377_SMI_LARB_CON_SET);
+	con |= MT8377_SMI_LARB_DCM;
+	return readl(base + MT8377_SMI_LARB_CON) == con ? 0 : -EIO;
+}
+
+static int mtk_smi_larb_config_port_mt8377(struct device *dev)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+	u32 ports, high = 0;
+	int ret;
+
+	/* No reset pulse on a bus master. Check before accessing its ports. */
+	ret = reset_control_status(larb->rst_con);
+	if (ret)
+		return ret < 0 ? ret : -EBUSY;
+
+	ports = readl(larb->base + MT8377_SMI_MMUEN0);
+	/* Only LARB1..3 have a second bank of port enables. */
+	if (larb->larbid)
+		high = readl(larb->base + MT8377_SMI_MMUEN1);
+	/* Don't let a physical client run through an inherited translation. */
+	if (ports || high) {
+		dev_err(dev, "unexpected M4U port mask %08x%08x\n", high, ports);
+		return -EBUSY;
+	}
+	return mt8377_smi_larb_dcm(larb->base);
+}
+
+static const struct mtk_smi_larb_gen mtk_smi_larb_mt8377 = {
+	.config_port = mtk_smi_larb_config_port_mt8377,
+};
+
+/* The M4U serializes route changes and holds this arbiter powered. */
+int mt8377_smi_set_mmu(struct device *dev, u32 old, u32 ports)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+	void __iomem *reg;
+
+	if (!larb || larb->larb_gen != &mtk_smi_larb_mt8377)
+		return -ENODEV;
+
+	reg = larb->base + MT8377_SMI_MMUEN0;
+	if ((larb->larbid && readl(larb->base + MT8377_SMI_MMUEN1)) ||
+	    readl(reg) != old)
+		return -EBUSY;
+	if (ports == old)
+		return 0;
+
+	writel(ports, reg);
+	if (readl(reg) == ports)
+		return 0;
+
+	writel(old, reg);
+	return readl(reg) == old ? -EIO : -EUCLEAN;
+}
+EXPORT_SYMBOL_GPL(mt8377_smi_set_mmu);
+
+/*
+ * MT8377 has a single invalidate command port in SMI common. The M4U
+ * driver serializes commands across arbiters and verifies the local tags
+ * before releasing the lock. The command register is write-only.
+ */
+int mt8377_smi_invalidate(struct device *dev, u32 start, u32 end)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+	struct mtk_smi *common;
+	void __iomem *base;
+	u32 select, cmd, prev_start, prev_end;
+	int ret = 0;
+
+	if (!larb || larb->larb_gen != &mtk_smi_larb_mt8377)
+		return -ENODEV;
+	common = dev_get_drvdata(larb->smi_common_dev);
+	if (!common || common->plat->type != MTK_SMI_MT8377)
+		return -ENODEV;
+
+	base = common->base;
+	prev_start = readl(base + MT8377_SMI_MMU_START);
+	prev_end = readl(base + MT8377_SMI_MMU_END);
+	select = (start & GENMASK(31, 12)) | BIT(larb->larbid);
+	cmd = !start && end == U32_MAX ? MT8377_SMI_MMU_INV_ALL : MT8377_SMI_MMU_INV_RANGE;
+	writel(select, base + MT8377_SMI_MMU_START);
+	writel(end & GENMASK(31, 12), base + MT8377_SMI_MMU_END);
+	if (readl(base + MT8377_SMI_MMU_START) != select ||
+	    readl(base + MT8377_SMI_MMU_END) != (end & GENMASK(31, 12))) {
+		ret = -EIO;
+	} else {
+		writel(cmd, base + MT8377_SMI_MMU_INV);
+		readl(base + MT8377_SMI_MMU_START);
+	}
+
+	writel(prev_start, base + MT8377_SMI_MMU_START);
+	writel(prev_end, base + MT8377_SMI_MMU_END);
+	if (readl(base + MT8377_SMI_MMU_START) != prev_start ||
+	    readl(base + MT8377_SMI_MMU_END) != prev_end)
+		return -EIO;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt8377_smi_invalidate);
+
+/*
+ * The level-one arbiter grants N/128 of the 64-bit AXI port. The soft
+ * filter allows spare bandwidth to be used. Do not select a hard cap or
+ * change the global priority sideband. The ICC core serializes updates.
+ */
+static int mt8377_smi_filter(struct mtk_smi *common, unsigned int id, u32 bw,
+			     unsigned long rate)
+{
+	u32 grants, value = 0, old = common->bw_filter[id];
+	void __iomem *reg = common->base + MT8377_SMI_L1ARB(id);
+	int ret;
+
+	if (bw) {
+		u64 capacity = (u64)rate * MT8377_SMI_AXI_BYTES;
+		u64 bytes = (u64)bw * 1000;
+
+		if (bytes > capacity)
+			return -ERANGE;
+		grants = DIV64_U64_ROUND_UP(bytes * MT8377_SMI_BW_GRANTS, capacity);
+		value = MT8377_SMI_BW_ENABLE | grants;
+	}
+
+	ret = mt8377_write_filter(reg, old, value);
+	if (!ret)
+		common->bw_filter[id] = value;
+	return ret;
+}
+
+/* Only restore active Linux votes, and only from the disabled state. */
+static int mt8377_smi_restore_filters(struct mtk_smi *common)
+{
+	static const u32 disabled[ARRAY_SIZE(common->bw_filter)];
+	unsigned int stride = MT8377_SMI_L1ARB(1) - MT8377_SMI_L1ARB(0);
+	unsigned long missing = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(common->bw_filter); i++) {
+		void __iomem *reg = common->base + MT8377_SMI_L1ARB(i);
+		u32 vote = common->bw_filter[i], current_vote;
+
+		if (!vote)
+			continue;
+		current_vote = readl(reg);
+		if (current_vote == vote)
+			continue;
+		if (current_vote)
+			return -EBUSY;
+		missing |= BIT(i);
+	}
+
+	return mt8377_restore_filters(common->base + MT8377_SMI_L1ARB(0), stride,
+				       missing, disabled, common->bw_filter);
+}
+
+int mt8377_smi_set_bw(struct device *dev, unsigned int id, u32 bw, unsigned long rate)
+{
+	struct mtk_smi *common = dev_get_drvdata(dev);
+	int ret;
+
+	if (!common || common->plat->type != MTK_SMI_MT8377 ||
+	    id >= ARRAY_SIZE(common->bw_filter))
+		return -EINVAL;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	ret = mt8377_smi_filter(common, id, bw, rate);
+	pm_runtime_put(dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt8377_smi_set_bw);
+
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt2701 = {
 	.port_in_larb = {
 		LARB0_PORT_OFFSET, LARB1_PORT_OFFSET,
@@ -612,6 +817,7 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt8195 = {
 };
 
 static const struct of_device_id mtk_smi_larb_of_ids[] = {
+	{.compatible = "mediatek,mt8377-smi-larb", .data = &mtk_smi_larb_mt8377},
 	{.compatible = "mediatek,mt2701-smi-larb", .data = &mtk_smi_larb_mt2701},
 	{.compatible = "mediatek,mt2712-smi-larb", .data = &mtk_smi_larb_mt2712},
 	{.compatible = "mediatek,mt6779-smi-larb", .data = &mtk_smi_larb_mt6779},
@@ -699,12 +905,9 @@ static int mtk_smi_device_link_common(struct device *dev, struct device **com_de
 
 	smi_com_pdev = of_find_device_by_node(smi_com_node);
 	of_node_put(smi_com_node);
-	if (!smi_com_pdev) {
-		dev_err(dev, "Failed to get the smi_common device\n");
-		return -EINVAL;
-	}
+	if (!smi_com_pdev)
+		return -EPROBE_DEFER;
 
-	/* smi common is the supplier, Make sure it is ready before */
 	if (!platform_get_drvdata(smi_com_pdev)) {
 		put_device(&smi_com_pdev->dev);
 		return -EPROBE_DEFER;
@@ -714,7 +917,7 @@ static int mtk_smi_device_link_common(struct device *dev, struct device **com_de
 	link = device_link_add(dev, smi_com_dev,
 			       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
 	if (!link) {
-		dev_err(dev, "Unable to link smi-common dev\n");
+		dev_err(dev, "Unable to link %pOF\n", smi_com_dev->of_node);
 		put_device(&smi_com_pdev->dev);
 		return -ENODEV;
 	}
@@ -723,6 +926,41 @@ static int mtk_smi_device_link_common(struct device *dev, struct device **com_de
 
 	return 0;
 }
+
+/**
+ * mtk_smi_larb_get() - link a master to its local arbiter for runtime PM
+ * @dev: multimedia master with an optional mediatek,larb phandle
+ *
+ * Return: the arbiter until consumer unbind, NULL if absent or ERR_PTR().
+ */
+struct device *mtk_smi_larb_get(struct device *dev)
+{
+	struct platform_device *pdev;
+	struct device *larb;
+	struct device_node *np;
+
+	if (!of_property_present(dev->of_node, "mediatek,larb"))
+		return NULL;
+	np = of_parse_phandle(dev->of_node, "mediatek,larb", 0);
+	if (!np)
+		return ERR_PTR(-EINVAL);
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	/* The master may already be accessing the bus during probe. */
+	larb = &pdev->dev;
+	if (!device_is_bound(larb))
+		larb = ERR_PTR(-EPROBE_DEFER);
+	else if (!device_link_add(dev, larb, DL_FLAG_PM_RUNTIME | DL_FLAG_RPM_ACTIVE |
+				  DL_FLAG_AUTOREMOVE_CONSUMER))
+		larb = ERR_PTR(-EINVAL);
+	put_device(&pdev->dev);
+
+	return larb;
+}
+EXPORT_SYMBOL_GPL(mtk_smi_larb_get);
 
 static int mtk_smi_dts_clk_init(struct device *dev, struct mtk_smi *smi,
 				const char * const clks[],
@@ -783,8 +1021,27 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 	if (IS_ERR(larb->base))
 		return PTR_ERR(larb->base);
 
-	ret = mtk_smi_dts_clk_init(dev, &larb->smi, mtk_smi_larb_clks,
-				   MTK_SMI_LARB_REQ_CLK_NR, MTK_SMI_LARB_OPT_CLK_NR);
+	if (larb->larb_gen == &mtk_smi_larb_mt8377) {
+		u32 id;
+
+		if (of_property_read_u32(dev->of_node, "mediatek,larb-id", &id) || id > 3)
+			return -EINVAL;
+		larb->larbid = id;
+		if (id == 3) {
+			larb->rst_con = devm_reset_control_get_optional_exclusive(dev, NULL);
+			if (IS_ERR(larb->rst_con))
+				return dev_err_probe(dev, PTR_ERR(larb->rst_con), "cannot get reset\n");
+		}
+		if (id == 2)
+			ret = mtk_smi_dts_clk_init(dev, &larb->smi, mt8377_larb2_clks,
+						   ARRAY_SIZE(mt8377_larb2_clks), 0);
+		else
+			ret = mtk_smi_dts_clk_init(dev, &larb->smi, mt8377_larb_clks,
+						   ARRAY_SIZE(mt8377_larb_clks), 0);
+	} else {
+		ret = mtk_smi_dts_clk_init(dev, &larb->smi, mtk_smi_larb_clks,
+					   MTK_SMI_LARB_REQ_CLK_NR, MTK_SMI_LARB_OPT_CLK_NR);
+	}
 	if (ret)
 		return ret;
 
@@ -795,6 +1052,17 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, larb);
+
+	/* The MT8377 M4U owns its routes via a device link, without components. */
+	if (larb->larb_gen == &mtk_smi_larb_mt8377) {
+		pm_runtime_enable(dev);
+		larb->smi.pmu = mt8377_larb_pmu_register(dev, larb->base, larb->larbid);
+		if (IS_ERR(larb->smi.pmu)) {
+			dev_warn(dev, "SMI monitor unavailable: %pe\n", larb->smi.pmu);
+			larb->smi.pmu = NULL;
+		}
+		return 0;
+	}
 
 	/* The larbid are sequential for IOMMU if this property is not present */
 	ret = of_property_read_u32(dev->of_node, "mediatek,larb-id", &larb->larbid);
@@ -841,9 +1109,11 @@ static void mtk_smi_larb_remove(struct platform_device *pdev)
 	if (larb->nb.notifier_call)
 		dev_pm_genpd_remove_notifier(&pdev->dev);
 
+	mt8377_pmu_unregister(larb->smi.pmu);
 	device_link_remove(&pdev->dev, larb->smi_common_dev);
 	pm_runtime_disable(&pdev->dev);
-	component_del(&pdev->dev, &mtk_smi_larb_component_ops);
+	if (larb->larb_gen != &mtk_smi_larb_mt8377)
+		component_del(&pdev->dev, &mtk_smi_larb_component_ops);
 	put_device(larb->smi_common_dev);
 }
 
@@ -859,9 +1129,10 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 	 * component master bind has populated larb->mmu and larb->bank.
 	 * Fail the resume with -EAGAIN: the larb stays RPM_SUSPENDED and
 	 * retryable, and the next resume after the bind configures the
-	 * larb ports.
+	 * larb ports. MT8377 needs neither pointer and its M4U must
+	 * resume the larb before it can program the routes.
 	 */
-	if (!smp_load_acquire(&larb->bound)) {
+	if (larb_gen != &mtk_smi_larb_mt8377 && !smp_load_acquire(&larb->bound)) {
 		dev_dbg(dev, "not yet bound to an iommu, skipping port configuration\n");
 		return -EAGAIN;
 	}
@@ -874,7 +1145,12 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 		mtk_smi_larb_sleep_ctrl_disable(larb);
 
 	/* Configure the basic setting for this larb */
-	return larb_gen->config_port(dev);
+	ret = larb_gen->config_port(dev);
+	if (!ret)
+		ret = mt8377_pmu_resume(larb->smi.pmu);
+	if (ret)
+		clk_bulk_disable_unprepare(larb->smi.clk_num, larb->smi.clks);
+	return ret;
 }
 
 static int __maybe_unused mtk_smi_larb_suspend(struct device *dev)
@@ -888,6 +1164,14 @@ static int __maybe_unused mtk_smi_larb_suspend(struct device *dev)
 			return ret;
 	}
 
+	/* M4U must have withdrawn every route before the local clocks stop. */
+	if (larb->larb_gen == &mtk_smi_larb_mt8377) {
+		ret = mt8377_smi_set_mmu(dev, 0, 0);
+		if (ret)
+			return ret;
+	}
+
+	mt8377_pmu_suspend(larb->smi.pmu);
 	clk_bulk_disable_unprepare(larb->smi.clk_num, larb->smi.clks);
 	return 0;
 }
@@ -1040,7 +1324,12 @@ static const struct mtk_smi_common_plat mtk_smi_common_mt8365 = {
 	.bus_sel  = F_MMU1_LARB(2) | F_MMU1_LARB(4),
 };
 
+static const struct mtk_smi_common_plat mtk_smi_common_mt8377 = {
+	.type = MTK_SMI_MT8377,
+};
+
 static const struct of_device_id mtk_smi_common_of_ids[] = {
+	{.compatible = "mediatek,mt8377-smi-common", .data = &mtk_smi_common_mt8377},
 	{.compatible = "mediatek,mt2701-smi-common", .data = &mtk_smi_common_gen1},
 	{.compatible = "mediatek,mt2712-smi-common", .data = &mtk_smi_common_gen2},
 	{.compatible = "mediatek,mt6779-smi-common", .data = &mtk_smi_common_mt6779},
@@ -1083,7 +1372,10 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 		else if (common->plat->type == MTK_SMI_GEN2_SUB_COMM)
 			clk_required = MTK_SMI_SUB_COM_GALS_REQ_CLK_NR;
 	}
-	ret = mtk_smi_dts_clk_init(dev, common, mtk_smi_common_clks, clk_required, 0);
+	if (common->plat->type == MTK_SMI_MT8377)
+		ret = mtk_smi_dts_clk_init(dev, common, &mtk_smi_common_clks[1], 1, 0);
+	else
+		ret = mtk_smi_dts_clk_init(dev, common, mtk_smi_common_clks, clk_required, 0);
 	if (ret)
 		return ret;
 
@@ -1116,6 +1408,13 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(dev);
 	platform_set_drvdata(pdev, common);
+	if (common->plat->type == MTK_SMI_MT8377) {
+		common->pmu = mt8377_common_pmu_register(dev, common->base);
+		if (IS_ERR(common->pmu)) {
+			dev_warn(dev, "SMI monitor unavailable: %pe\n", common->pmu);
+			common->pmu = NULL;
+		}
+	}
 	return 0;
 }
 
@@ -1123,6 +1422,7 @@ static void mtk_smi_common_remove(struct platform_device *pdev)
 {
 	struct mtk_smi *common = dev_get_drvdata(&pdev->dev);
 
+	mt8377_pmu_unregister(common->pmu);
 	if (common->plat->type == MTK_SMI_GEN2_SUB_COMM)
 		device_link_remove(&pdev->dev, common->smi_common_dev);
 	pm_runtime_disable(&pdev->dev);
@@ -1140,8 +1440,15 @@ static int __maybe_unused mtk_smi_common_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	if (common->plat->type != MTK_SMI_GEN2)
-		return 0;
+	if (common->plat->type != MTK_SMI_GEN2) {
+		if (common->plat->type == MTK_SMI_MT8377)
+			ret = mt8377_smi_restore_filters(common);
+		if (!ret)
+			ret = mt8377_pmu_resume(common->pmu);
+		if (ret)
+			clk_bulk_disable_unprepare(common->clk_num, common->clks);
+		return ret;
+	}
 
 	for (i = 0; i < SMI_COMMON_INIT_REGS_NR && init && init[i].offset; i++)
 		writel_relaxed(init[i].value, common->base + init[i].offset);
@@ -1154,6 +1461,7 @@ static int __maybe_unused mtk_smi_common_suspend(struct device *dev)
 {
 	struct mtk_smi *common = dev_get_drvdata(dev);
 
+	mt8377_pmu_suspend(common->pmu);
 	clk_bulk_disable_unprepare(common->clk_num, common->clks);
 	return 0;
 }
@@ -1190,6 +1498,10 @@ static void __exit mtk_smi_exit(void)
 	platform_unregister_drivers(smidrivers, ARRAY_SIZE(smidrivers));
 }
 module_exit(mtk_smi_exit);
+
+#ifdef CONFIG_MTK_SMI_KUNIT_TEST
+#include "mtk-smi-test.c"
+#endif
 
 MODULE_DESCRIPTION("MediaTek SMI driver");
 MODULE_LICENSE("GPL v2");

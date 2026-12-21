@@ -185,11 +185,13 @@ static const void * __init arch_get_next_mach(const char *const **match)
 /**
  * setup_machine_fdt - Machine setup when an dtb was passed to the kernel
  * @dt_virt: virtual address of dt blob
+ * @dt_phys: physical address of dt blob passed in r2
  *
  * If a dtb was passed to the kernel in r2, then use it to choose the
  * correct machine_desc and to setup the system.
  */
-const struct machine_desc * __init setup_machine_fdt(void *dt_virt)
+const struct machine_desc * __init setup_machine_fdt(void *dt_virt,
+						     phys_addr_t dt_phys)
 {
 	const struct machine_desc *mdesc, *mdesc_best = NULL;
 
@@ -200,7 +202,8 @@ const struct machine_desc * __init setup_machine_fdt(void *dt_virt)
 
 	mdesc_best = &__mach_desc_GENERIC_DT;
 
-	if (!dt_virt || !early_init_dt_verify(dt_virt, __pa(dt_virt)))
+	/* The fixed FDT mapping is independent of the linear map. */
+	if (!dt_virt || !early_init_dt_verify(dt_virt, dt_phys))
 		return NULL;
 
 	mdesc = of_flat_dt_match_machine(mdesc_best, arch_get_next_mach);

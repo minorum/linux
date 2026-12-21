@@ -378,9 +378,18 @@ config DRM_PANEL_ORIENTATION_QUIRKS
 config DRM_POWERVR_SGX
 	bool "PowerVR SGX hardware identification"
 	depends on DRM && ARCH_MEDIATEK && COMMON_CLK && PM_GENERIC_DOMAINS
+	select DEVFREQ_GOV_PERFORMANCE if PM_DEVFREQ
 	help
 	  Enable the platform resource and core identification probe for the
 	  PowerVR SGX GPU found in MediaTek MT8377.
+
+config DRM_POWERVR_SGX_KUNIT_TEST
+	bool "PowerVR SGX clock and power ownership tests" if !KUNIT_ALL_TESTS
+	depends on DRM_POWERVR_SGX && PM_DEVFREQ && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test GPU clock, OPP and suspend decisions on a private device
+	  without touching the GPU or publishing any DMA address.
 
 config DRM_POWERVR_SGX_IRQ_TEST
 	bool "Test PowerVR SGX timer interrupt during probe"
@@ -393,8 +402,10 @@ config DRM_POWERVR_SGX_MMU_TEST
 	bool "Test PowerVR SGX directory programming during probe"
 	depends on DRM_POWERVR_SGX
 	help
-	  For hardware bring-up, install and remove an empty DMA-backed GPU
-	  page directory with no jobs running.
+	  For hardware bring-up, install a DMA-backed GPU page directory.
+	  After publication all backing and power references are retained for
+	  the boot. System suspend and manual unbind are unavailable. Do not
+	  use this on a system that will reboot with memory still in use.
 
 config DRM_POWERVR_SGX_EXEC_TEST
 	bool "Test a translated PowerVR SGX kernel task"
@@ -404,11 +415,23 @@ config DRM_POWERVR_SGX_EXEC_TEST
 	  the GPU MMU when the exec_test parameter is enabled.
 
 config DRM_POWERVR_SGX_TIMER_RATE_TEST
-	bool "Measure the free-running PowerVR SGX timer during probe"
+	bool "Measure the free-running PowerVR SGX timer at runtime resume"
 	depends on DRM_POWERVR_SGX
 	depends on !DRM_POWERVR_SGX_IRQ_TEST && !DRM_POWERVR_SGX_MMU_TEST
 	help
-	  Sample the timer while the GPU is powered and clocked. This test
-	  does not arm an event timer or write GPU registers.
+	  Sample the timer while the GPU is powered and clocked. The
+	  default test only reads the GPU. With built-in MT8377 clocks,
+	  timer_active additionally toggles the first clock control,
+	  checks MFG idle and verifies restoration without enabling
+	  interrupts, publishing a directory or submitting work.
+
+config DRM_POWERVR_SGX_EVENT_KUNIT_TEST
+	bool "Check powered SGX clock requests during a hardware timer event"
+	depends on DRM_POWERVR_SGX_TIMER_RATE_TEST && COMMON_CLK_MT8377_MMSYS=y
+	depends on PM_DEVFREQ && KUNIT=y
+	help
+	  Manually race a devfreq request against the SGX event timer with
+	  PDS and host interrupts disabled and no BIF directory. Requires a
+	  separate one-shot enable and a runtime-active identification driver.
 
 source "drivers/gpu/drm/powervr-sgx-shared/Kconfig"

@@ -54,4 +54,5 @@ static const char * const mediatek_board_dt_compat[] = {
 DT_MACHINE_START(MEDIATEK_DT, "Mediatek (Device Tree)")
 	.dt_compat	= mediatek_board_dt_compat,
 	.init_time	= mediatek_timer_init,
+	.l2c_aux_mask	= ~0U,
 MACHINE_END

@@ -105,6 +105,20 @@ static unsigned int mtk_eint_can_en_debounce(struct mtk_eint *eint,
 		return 0;
 }
 
+static void mtk_eint_set_pol_per_pin(struct mtk_eint *eint,
+				     unsigned int hwirq, bool high)
+{
+	const struct mtk_eint_pin *pin = &eint->pins[hwirq];
+	void __iomem *reg = eint->base[pin->instance] +
+			    eint->regs->pol_per_pin +
+			    pin->index * sizeof(u32);
+	u32 value = readl(reg) & ~eint->regs->pol_per_pin_mask;
+
+	if (high)
+		value |= eint->regs->pol_per_pin_mask;
+	writel(value, reg);
+}
+
 static int mtk_eint_flip_edge(struct mtk_eint *eint, int hwirq)
 {
 	int start_level, curr_level;
@@ -117,11 +131,15 @@ static int mtk_eint_flip_edge(struct mtk_eint *eint, int hwirq)
 
 	do {
 		start_level = curr_level;
-		if (start_level)
-			reg_offset = eint->regs->pol_clr;
-		else
-			reg_offset = eint->regs->pol_set;
-		writel(mask, reg + reg_offset);
+		if (eint->regs->pol_per_pin_mask) {
+			mtk_eint_set_pol_per_pin(eint, hwirq, !start_level);
+		} else {
+			if (start_level)
+				reg_offset = eint->regs->pol_clr;
+			else
+				reg_offset = eint->regs->pol_set;
+			writel(mask, reg + reg_offset);
+		}
 
 		curr_level = eint->gpio_xlate->get_gpio_state(eint->pctl,
 							      hwirq);
@@ -181,19 +199,19 @@ static void mtk_eint_ack(struct irq_data *d)
 	writel(mask, reg);
 }
 
-/* Early EINT uses one polarity register per line and has no both-edge mode. */
+/* Early EINT uses one polarity register per line and emulates both-edge. */
 static int mtk_eint_set_type_per_pin(struct irq_data *d, unsigned int type)
 {
 	struct mtk_eint *eint = irq_data_get_irq_chip_data(d);
-	const struct mtk_eint_pin *pin = &eint->pins[d->hwirq];
+	struct mtk_eint_pin *pin = &eint->pins[d->hwirq];
 	u32 mask = BIT(pin->index % 32);
 	void __iomem *reg;
 	bool enabled;
-	u32 value;
 
 	switch (type) {
 	case IRQ_TYPE_EDGE_RISING:
 	case IRQ_TYPE_EDGE_FALLING:
+	case IRQ_TYPE_EDGE_BOTH:
 	case IRQ_TYPE_LEVEL_HIGH:
 	case IRQ_TYPE_LEVEL_LOW:
 		break;
@@ -201,16 +219,18 @@ static int mtk_eint_set_type_per_pin(struct irq_data *d, unsigned int type)
 		return -EINVAL;
 	}
 
+	pin->dual_edge = (type == IRQ_TYPE_EDGE_BOTH);
+
 	enabled = eint->cur_mask[pin->instance][pin->index / 32] & mask;
 	if (enabled)
 		mtk_eint_mask(d);
 
-	reg = eint->base[pin->instance] + eint->regs->pol_per_pin +
-	      pin->index * sizeof(u32);
-	value = readl(reg) & ~eint->regs->pol_per_pin_mask;
-	if (type & (IRQ_TYPE_EDGE_RISING | IRQ_TYPE_LEVEL_HIGH))
-		value |= eint->regs->pol_per_pin_mask;
-	writel(value, reg);
+	if (pin->dual_edge)
+		mtk_eint_flip_edge(eint, d->hwirq);
+	else
+		mtk_eint_set_pol_per_pin(eint, d->hwirq,
+					 !!(type & (IRQ_TYPE_EDGE_RISING |
+						    IRQ_TYPE_LEVEL_HIGH)));
 
 	reg = mtk_eint_get_offset(eint, d->hwirq, type & IRQ_TYPE_LEVEL_MASK ?
 				  eint->regs->sens_set : eint->regs->sens_clr);

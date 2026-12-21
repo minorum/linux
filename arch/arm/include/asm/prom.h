@@ -7,14 +7,17 @@
 #ifndef __ASMARM_PROM_H
 #define __ASMARM_PROM_H
 
+#include <linux/types.h>
+
 #ifdef CONFIG_OF
 
-extern const struct machine_desc *setup_machine_fdt(void *dt_virt);
+const struct machine_desc *setup_machine_fdt(void *dt_virt, phys_addr_t dt_phys);
 extern void __init arm_dt_init_cpu_maps(void);
 
 #else /* CONFIG_OF */
 
-static inline const struct machine_desc *setup_machine_fdt(void *dt_virt)
+static inline const struct machine_desc *setup_machine_fdt(void *dt_virt,
+							   phys_addr_t dt_phys)
 {
 	return NULL;
 }

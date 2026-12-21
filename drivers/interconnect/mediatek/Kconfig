@@ -6,6 +6,25 @@ config INTERCONNECT_MTK
 	help
 	  Support for MediaTek's bus interconnect hardware.
 
+config INTERCONNECT_MTK_MT8377
+	bool "MediaTek MT8377 EMI and multimedia interconnect"
+	depends on INTERCONNECT_MTK && MTK_MT8377_DRAMC && MTK_SMI=y
+	select PM_DEVFREQ_EVENT if PERF_EVENTS
+	help
+	  Model the AXI and SMI paths to external memory and aggregate their
+	  bandwidth requirements through DRAM frequency QoS. Set soft limits
+	  on each active EMI master and SMI local arbiter. With PERF_EVENTS
+	  the coupled EMI and DRAM counters form a system-wide PMU.
+
+config INTERCONNECT_MTK_MT8377_KUNIT_TEST
+	bool "MT8377 interconnect hardware tests"
+	depends on INTERCONNECT_MTK_MT8377 && KUNIT=y && KUNIT_DEBUGFS
+	depends on !KUNIT_AUTORUN_ENABLED
+	help
+	  Exercise bounded concurrent bandwidth requests on the live MT8377
+	  provider. Run manually through KUnit debugfs on an isolated test
+	  system with an active RGB565 display. Do not select in production.
+
 config INTERCONNECT_MTK_DVFSRC_EMI
 	tristate "MediaTek DVFSRC EMI interconnect driver"
 	depends on INTERCONNECT_MTK && MTK_DVFSRC

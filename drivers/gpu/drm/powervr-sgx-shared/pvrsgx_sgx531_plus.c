@@ -73,8 +73,10 @@ enum fill_page {
 #define SCENE_GUARD	0xa5c3f17e
 #define SCENE_TRIANGLE	0xff4c3218
 #define SCENE_BACKGROUND 0xff713b26
-#define PLUS_BYTES (PLUS_FILL_OFFSET + PLUS_TRANSFERS * FILL_PAGES * SZ_4K + \
-		    PLUS_SCENE_STAGE * (SCENE_PAGES + SCENE_TABLES) * SZ_4K)
+#define PLUS_CLIENT_OFFSET (PLUS_FILL_OFFSET + PLUS_TRANSFERS * FILL_PAGES * SZ_4K + \
+			    PLUS_SCENE_STAGE * (SCENE_PAGES + SCENE_TABLES) * SZ_4K)
+#define PLUS_BYTES (PLUS_CLIENT_OFFSET + \
+		    IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL) * SZ_8K)
 #define FILL_DEST	0x02001000
 #define FILL_SPECIAL	0x08805000
 #define FILL_PDS	0x0dc06000
@@ -479,6 +481,27 @@ static int plus_map_fill_page(void *cpu, u32 arena, enum fill_page table,
 	return 0;
 }
 
+/* Stage both private outputs before publishing the root. */
+static int plus_fill_outputs(void *cpu, u32 dma, dma_addr_t dest_a, dma_addr_t dest_b)
+{
+	u32 arena = dma + PLUS_FILL_OFFSET;
+	int err;
+
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL)) {
+		memset(cpu + PLUS_CLIENT_OFFSET, 0x5a, SZ_4K);
+		memset(cpu + PLUS_CLIENT_OFFSET + SZ_4K, 0xc3, SZ_4K);
+		dest_a = dma + PLUS_CLIENT_OFFSET;
+		dest_b = dest_a + SZ_4K;
+	}
+
+	err = plus_map_fill_page(cpu, arena, GENERAL_PT, FILL_DEST, dest_a, SGX_MMU_PTE_VALID);
+	if (err || IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_LIVE_LEAF))
+		return err;
+
+	return plus_map_fill_page(cpu, arena, GENERAL_PT, FILL_DEST + SZ_4K, dest_b,
+				  SGX_MMU_PTE_VALID);
+}
+
 static int plus_fill_stage(struct device *dev, void *cpu, u32 dma,
 			   dma_addr_t dest_a, dma_addr_t dest_b)
 {
@@ -550,24 +573,9 @@ static int plus_fill_stage(struct device *dev, void *cpu, u32 dma,
 		if (err)
 			return err;
 	}
-	if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL)) {
-		__le32 *root = cpu;
-
-		root[FILL_DEST >> 22] =
-			cpu_to_le32((arena + GENERAL_PT * SZ_4K) | SGX_MMU_PDE_VALID);
-		goto init_context;
-	}
-	err = plus_map_fill_page(cpu, arena, GENERAL_PT, FILL_DEST, dest_a,
-				 SGX_MMU_PTE_VALID);
+	err = plus_fill_outputs(cpu, dma, dest_a, dest_b);
 	if (err)
 		return err;
-	if (!IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_LIVE_LEAF)) {
-		err = plus_map_fill_page(cpu, arena, GENERAL_PT, FILL_DEST + SZ_4K, dest_b,
-					 SGX_MMU_PTE_VALID);
-		if (err)
-			return err;
-	}
-init_context:
 	put_unaligned_le32(1, ctx);
 	put_unaligned_le32(1, ctx + 4);
 	put_unaligned_le32(dma, ctx + 8);
@@ -624,6 +632,32 @@ static void plus_color_report(struct device *dev, unsigned int job, const __le32
 	}
 	for (unsigned int y = 0; y < 16; y++)
 		dev_info(dev, "SGX531 PLUS job %u row %u %64phN\n", job, y, &pixels[16 * y]);
+}
+
+/*
+ * A firmware cursor can also move on a recovery path. Keep the clock and
+ * the DMA mappings even after a verified render. An ambiguous job must
+ * never become an idle sample or permit a second dispatch.
+ */
+static int plus_render_ready(struct pvrsgx_device *sdev)
+{
+	lockdep_assert_held(&sdev->clk_lock);
+
+	if (!sdev->clks_enabled || sdev->sgx531_unconfirmed ||
+	    (readl(sdev->regs + SGX_CR_EVENT_STATUS) & PLUS_PBE_END))
+		return -EBUSY;
+	if ((readl(sdev->regs + SGX_CR_BIF_INT_STAT) & PLUS_BIF_FAULT_REQ) ||
+	    readl(sdev->regs + SGX_CR_BIF_FAULT))
+		return -EIO;
+
+	return 0;
+}
+
+static void plus_render_confirm(struct pvrsgx_device *sdev, u64 start, u64 end)
+{
+	lockdep_assert_held(&sdev->clk_lock);
+	sgx_load_account(&sdev->sgx531_load, start, end);
+	sdev->sgx531_unconfirmed = false;
 }
 
 static bool plus_scene_completed(struct pvrsgx_device *sdev,
@@ -689,8 +723,13 @@ static int plus_scene_run(struct pvrsgx_device *sdev, void *data,
 	u32 first_bif = 0, first_fault = 0;
 	unsigned int region_changes = 0, matched = 0, guard_changes = 0;
 	bool complete, retirement_guards;
+	u64 start, end;
 	int err;
 
+	guard(mutex)(&sdev->clk_lock);
+	err = plus_render_ready(sdev);
+	if (err)
+		return err;
 	if (READ_ONCE(*stage->ready) || READ_ONCE(stage->retire[1]) ||
 	    READ_ONCE(stage->retire[5]) != cpu_to_le32(1) ||
 	    eot[0] != cpu_to_le32(SCENE_GUARD) || eot[1] ||
@@ -702,10 +741,14 @@ static int plus_scene_run(struct pvrsgx_device *sdev, void *data,
 		 bif, readl(sdev->regs + SGX_CR_BIF_FAULT));
 	if (bif & PLUS_BIF_FAULT_REQ)
 		return -EIO;
+	sdev->sgx531_unconfirmed = true;
+	start = ktime_get_ns();
 	WRITE_ONCE(*stage->ready, cpu_to_le32(1));
 	plus_kick(sdev, data, 1, 420, 0, SCENE_CTX);
 	err = read_poll_timeout(plus_scene_completed, complete, complete, 20, 100000,
 				false, sdev, stage, &events, &events2, &first_bif, &first_fault);
+	end = ktime_get_ns();
+	events |= readl(sdev->regs + SGX_CR_EVENT_STATUS);
 	dma_rmb();
 	consumer = le32_to_cpu(READ_ONCE(ctl[1]));
 	bif = readl(sdev->regs + SGX_CR_BIF_INT_STAT);
@@ -773,7 +816,11 @@ static int plus_scene_run(struct pvrsgx_device *sdev, void *data,
 	retirement_guards = READ_ONCE(stage->retire[0]) == cpu_to_le32(SCENE_GUARD) &&
 			    READ_ONCE(stage->retire[2]) == cpu_to_le32(SCENE_GUARD) &&
 			    READ_ONCE(stage->retire[4]) == cpu_to_le32(SCENE_GUARD) &&
-			    READ_ONCE(stage->retire[6]) == cpu_to_le32(SCENE_GUARD);
+			    READ_ONCE(stage->retire[6]) == cpu_to_le32(SCENE_GUARD) &&
+			    READ_ONCE(eot[0]) == cpu_to_le32(SCENE_GUARD) &&
+			    READ_ONCE(eot[2]) == cpu_to_le32(SCENE_GUARD) &&
+			    READ_ONCE(background[0]) == cpu_to_le32(SCENE_GUARD) &&
+			    READ_ONCE(background[2]) == cpu_to_le32(SCENE_GUARD);
 	for (unsigned int i = 0; i < SZ_4K / sizeof(__le32); i++) {
 		u32 word = le32_to_cpu(READ_ONCE(stage->dest[i]));
 
@@ -790,12 +837,14 @@ static int plus_scene_run(struct pvrsgx_device *sdev, void *data,
 	dev_info(dev, "SGX531 PLUS indexed scene region changed %u pixels matched %u destination guards changed %u retirement guards %u\n",
 		 region_changes, matched, guard_changes, retirement_guards);
 	plus_color_report(dev, 0, &stage->dest[16]);
-	if (consumer != 2 || ((bif | first_bif) & PLUS_BIF_FAULT_REQ) || fault ||
+	if (!(events & PLUS_PBE_END) || consumer != 2 ||
+	    ((bif | first_bif) & PLUS_BIF_FAULT_REQ) || fault ||
 	    !region_changes || matched != 256 ||
 	    guard_changes || !retirement_guards) {
 		plus_scene_report(sdev, stage, trace, trace_before, region_changes);
 		return -EIO;
 	}
+	plus_render_confirm(sdev, start, end);
 	return 0;
 }
 
@@ -811,6 +860,7 @@ struct plus_transfer_receipt {
 	u32 token;
 	u32 ring_read;
 	u32 ccb_read;
+	u32 bif;
 	bool pbe_seen;
 };
 
@@ -821,6 +871,7 @@ static bool plus_transfer_done(struct pvrsgx_device *sdev, const __le32 *status,
 {
 	/* The firmware services events independently, so a poll can miss PBE. */
 	receipt->pbe_seen |= !!(readl(sdev->regs + SGX_CR_EVENT_STATUS) & PLUS_PBE_END);
+	receipt->bif |= readl(sdev->regs + SGX_CR_BIF_INT_STAT) & PLUS_BIF_FAULT_REQ;
 	receipt->token = le32_to_cpu(READ_ONCE(*status));
 	receipt->ring_read = le32_to_cpu(READ_ONCE(*ring_read));
 	receipt->ccb_read = le32_to_cpu(READ_ONCE(*ccb_read));
@@ -829,7 +880,7 @@ static bool plus_transfer_done(struct pvrsgx_device *sdev, const __le32 *status,
 }
 
 static int plus_fill_one(struct pvrsgx_device *sdev, void *cpu, __le32 *dest,
-			 unsigned int job, unsigned int slot, bool *verified)
+			 unsigned int job, unsigned int slot, __le32 *snapshot)
 {
 	struct device *dev = sdev->base.dev;
 	__le32 *ctl = cpu + PLUS_DATA_OFFSET + CCB_CTL;
@@ -841,11 +892,17 @@ static int plus_fill_one(struct pvrsgx_device *sdev, void *cpu, __le32 *dest,
 	__le32 *marker = cpu + PLUS_DATA_OFFSET + FENCE + EOT_MARKER_OFFSET;
 	__le32 *fragment = cpu + PLUS_DATA_OFFSET + FENCE + SCENE_BG_MARKER_OFFSET;
 	struct plus_transfer_receipt receipt = {};
-	u32 before, after, event_before, changed = 0, matching = 0, damaged = 0;
+	u32 before, after, event_before, event_after, fault;
+	u32 changed = 0, matching = 0, damaged = 0;
+	u64 start, done;
 	bool completed;
 	int err;
 	bool pbe = false, ordinary = false, status = false, dummy = false;
 
+	guard(mutex)(&sdev->clk_lock);
+	err = plus_render_ready(sdev);
+	if (err)
+		return err;
 	event_before = readl(sdev->regs + SGX_CR_EVENT_STATUS);
 	if (le32_to_cpu(READ_ONCE(ctl[0])) != slot || le32_to_cpu(READ_ONCE(ctl[1])) != slot ||
 	    le32_to_cpu(READ_ONCE(cursor[0])) != 0x1c0 * job ||
@@ -862,6 +919,8 @@ static int plus_fill_one(struct pvrsgx_device *sdev, void *cpu, __le32 *dest,
 		WRITE_ONCE(fragment[2], cpu_to_le32(SCENE_GUARD));
 	}
 	dev_info(dev, "SGX531 PLUS submitting 16x16 mode-3 job %u color %#x seed %#x\n", job, color, seed);
+	sdev->sgx531_unconfirmed = true;
+	start = ktime_get_ns();
 	WRITE_ONCE(cursor[0], cpu_to_le32(end));
 	plus_kick(sdev, cpu + PLUS_DATA_OFFSET, slot, 389,
 		  job == 2 ? PLUS_CCB_BIF_FLUSH : 0, PLUS_DATA + HWCTX);
@@ -869,6 +928,11 @@ static int plus_fill_one(struct pvrsgx_device *sdev, void *cpu, __le32 *dest,
 				completed && !(sgx531_test_timeout && !job), 20, 100000, false,
 				sdev, &fence[1], &cursor[1], &ctl[1], FILL_TOKEN + job,
 				end, slot + 1, &receipt);
+	done = ktime_get_ns();
+	event_after = readl(sdev->regs + SGX_CR_EVENT_STATUS);
+	receipt.pbe_seen |= !!(event_after & PLUS_PBE_END);
+	receipt.bif |= readl(sdev->regs + SGX_CR_BIF_INT_STAT) & PLUS_BIF_FAULT_REQ;
+	fault = readl(sdev->regs + SGX_CR_BIF_FAULT);
 	dma_rmb();
 	after = le32_to_cpu(READ_ONCE(trace[1])) & 511;
 	dma_rmb();
@@ -882,12 +946,14 @@ static int plus_fill_one(struct pvrsgx_device *sdev, void *cpu, __le32 *dest,
 	}
 	dev_info(dev, "SGX531 PLUS trace %u->%u latest %#x PBE %u ordinary %u status %u dummy %u\n",
 		 before, after, le32_to_cpu(READ_ONCE(trace[0])), pbe, ordinary, status, dummy);
-	dev_info(dev, "SGX531 PLUS PBE host sample job %u: before %#x seen %u after %#x\n",
-		 job, event_before, receipt.pbe_seen,
-		 readl(sdev->regs + SGX_CR_EVENT_STATUS));
+	dev_info(dev, "SGX531 PLUS PBE host sample job %u: before %#x seen %u after %#x BIF %#x/%#x\n",
+		 job, event_before, receipt.pbe_seen, event_after, receipt.bif, fault);
 	for (unsigned int i = 0; i < SZ_4K / 4; i++) {
-		u32 word = le32_to_cpu(READ_ONCE(dest[i]));
+		__le32 sample = READ_ONCE(dest[i]);
+		u32 word = le32_to_cpu(sample);
 
+		if (snapshot)
+			snapshot[i] = sample;
 		if (i >= 16 && i < 272) {
 			changed += word != seed;
 			matching += word == color;
@@ -930,13 +996,15 @@ static int plus_fill_one(struct pvrsgx_device *sdev, void *cpu, __le32 *dest,
 		}
 		return err;
 	}
-	plus_color_report(dev, job, &dest[16]);
+	plus_color_report(dev, job, (snapshot ?: dest) + 16);
 
-	if (damaged || dummy ||
+	if (damaged || dummy || !receipt.pbe_seen || receipt.bif || fault ||
 	    le32_to_cpu(READ_ONCE(fence[0])) != 0xd634159f ||
 	    le32_to_cpu(READ_ONCE(fence[2])) != 0xc2be8361)
 		return -EIO;
-	*verified = changed == 256 && matching == 256;
+	if (changed != 256 || matching != 256)
+		return -EIO;
+	plus_render_confirm(sdev, start, done);
 	return 0;
 }
 
@@ -971,7 +1039,7 @@ static struct dma_fence *plus_fill_add_fence(struct drm_gem_dma_object *target)
 		return ERR_PTR(-ENOMEM);
 	spin_lock_init(&fence->lock);
 	dma_fence_init(&fence->base, &plus_fence_ops, &fence->lock,
-		       dma_fence_context_alloc(1), 1);
+		       dma_fence_context_alloc(1), 1, 0);
 
 	err = dma_resv_lock(resv, NULL);
 	if (!err) {
@@ -992,16 +1060,12 @@ static int plus_fill_pair(struct pvrsgx_device *sdev, void *cpu, u32 dma,
 			  struct drm_gem_dma_object *target)
 {
 	struct device *dev = sdev->base.dev;
-	bool verified[2];
 	int err;
 
-	err = plus_fill_one(sdev, cpu, target->vaddr, 0, 1, &verified[0]);
+	err = plus_fill_one(sdev, cpu, target->vaddr, 0, 1, NULL);
 	if (err)
 		return err;
-	if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_LIVE_LEAF) ||
-	    IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL)) {
-		if (!verified[0])
-			return -EIO;
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_LIVE_LEAF)) {
 		/* The first command never referenced the second target VA. */
 		err = plus_map_fill_page(cpu, dma + PLUS_FILL_OFFSET, GENERAL_PT,
 					 FILL_DEST + SZ_4K, target->dma_addr + SZ_4K,
@@ -1011,15 +1075,7 @@ static int plus_fill_pair(struct pvrsgx_device *sdev, void *cpu, u32 dma,
 		dma_wmb();
 		dev_info(dev, "SGX531 PLUS published fresh GEM leaf for second fill\n");
 	}
-	err = plus_fill_one(sdev, cpu, target->vaddr + SZ_4K, 1, 2, &verified[1]);
-	if (err)
-		return err;
-	if (!verified[0] || !verified[1]) {
-		dev_err(dev, "SGX531 PLUS pixel check failed: A %s, B %s\n",
-			verified[0] ? "passed" : "failed", verified[1] ? "passed" : "failed");
-		return -EIO;
-	}
-	return 0;
+	return plus_fill_one(sdev, cpu, target->vaddr + SZ_4K, 1, 2, NULL);
 }
 
 /* Stock selector 298 accepts off (1), idle (2) and resume (3) in word 3. */
@@ -1088,19 +1144,19 @@ static int plus_fill(struct pvrsgx_device *sdev, void *cpu, u32 dma,
 		__le32 *pt = fill_page(cpu, GENERAL_PT);
 		unsigned int leaf = (FILL_DEST >> 12) & 1023;
 		dma_addr_t new_dma = target->dma_addr + 2 * SZ_4K;
-		bool verified;
 
 		/* Poison the old target while it is still privately owned. */
 		memset(target->vaddr, 0xa7, SZ_4K);
 		WRITE_ONCE(pt[leaf], cpu_to_le32(lower_32_bits(new_dma) | SGX_MMU_PTE_VALID));
 		dma_wmb();
 		dev_info(dev, "SGX531 PLUS replaced first fill leaf and requested stock BIF flush\n");
-		err = plus_fill_one(sdev, cpu, target->vaddr + 2 * SZ_4K, 2, PLUS_IDLE ? 5 : 3, &verified);
+		err = plus_fill_one(sdev, cpu, target->vaddr + 2 * SZ_4K, 2,
+				    PLUS_IDLE ? 5 : 3, NULL);
 		if (!err) {
 			bool old_unchanged = !memchr_inv(target->vaddr, 0xa7, SZ_4K);
 
 			dev_info(dev, "SGX531 PLUS original target canary intact %u\n", old_unchanged);
-			if (!verified || !old_unchanged)
+			if (!old_unchanged)
 				err = -EIO;
 		}
 	}
@@ -1142,39 +1198,76 @@ static int plus_fill(struct pvrsgx_device *sdev, void *cpu, u32 dma,
 	return devm_add_action_or_reset(dev, plus_pixels_remove, dir);
 }
 
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL)
 struct plus_client_job {
 	struct work_struct work;
 	struct pvrsgx_device *sdev;
 	struct drm_gem_dma_object *target;
 	struct dma_fence *fence;
 	unsigned int first, count;
+	__le32 snapshot[][SZ_4K / sizeof(__le32)] __counted_by(count);
 };
+
+static bool plus_client_mappings_valid(void *cpu, u32 dma)
+{
+	const __le32 *root = cpu, *pt = fill_page(cpu, GENERAL_PT);
+	u32 table = dma + PLUS_FILL_OFFSET + GENERAL_PT * SZ_4K;
+	u32 leaf = (FILL_DEST >> 12) & 1023;
+	u32 dest = dma + PLUS_CLIENT_OFFSET;
+
+	return READ_ONCE(root[FILL_DEST >> 22]) == cpu_to_le32(table | SGX_MMU_PDE_VALID) &&
+	       READ_ONCE(pt[leaf]) == cpu_to_le32(dest | SGX_MMU_PTE_VALID) &&
+	       READ_ONCE(pt[leaf + 1]) == cpu_to_le32((dest + SZ_4K) | SGX_MMU_PTE_VALID);
+}
+
+/*
+ * The GPU only ever sees one-shot pages in the retained arena. Its write
+ * responses cannot be used to retire a client BO. Deliver the exact words
+ * inspected by the CPU, and only if every fill in the batch passed.
+ */
+static int plus_client_execute(struct plus_client_job *job)
+{
+	struct pvrsgx_device *sdev = job->sdev;
+	void *cpu = sdev->sgx531_retained_root;
+	u32 dma = sdev->sgx531_retained_dma;
+	unsigned int i;
+	int err;
+
+	if (!cpu || !dma)
+		return -ENODEV;
+
+	for (i = 0; i < job->count; i++) {
+		unsigned int index = job->first + i;
+		u32 offset = PLUS_CLIENT_OFFSET + index * SZ_4K;
+		__le32 *dest = cpu + offset;
+
+		/* Do not overwrite any evidence of an unexpected writer. */
+		dma_rmb();
+		if (!plus_client_mappings_valid(cpu, dma) ||
+		    memchr_inv(dest, index ? 0xc3 : 0x5a, SZ_4K)) {
+			guard(mutex)(&sdev->clk_lock);
+			sdev->sgx531_unconfirmed = true;
+			return -EIO;
+		}
+		err = plus_fill_one(sdev, cpu, dest, index, 1 + index, job->snapshot[i]);
+		if (err)
+			return err;
+	}
+
+	memcpy(job->target->vaddr, job->snapshot, job->count * SZ_4K);
+	dma_wmb();
+	return 0;
+}
 
 static void plus_client_fill_work(struct work_struct *work)
 {
 	struct plus_client_job *job = container_of(work, struct plus_client_job, work);
 	struct pvrsgx_device *sdev = job->sdev;
-	struct drm_gem_dma_object *target = job->target;
 	bool cookie = dma_fence_begin_signalling();
 	int idx, err = -ENODEV;
 
 	if (drm_dev_enter(&sdev->base, &idx)) {
-		void *cpu = sdev->sgx531_retained_root;
-		u32 dma = sdev->sgx531_retained_dma;
-		bool verified;
-
-		memset(target->vaddr, job->first ? 0xc3 : 0x5a, SZ_4K);
-		err = plus_map_fill_page(cpu, dma + PLUS_FILL_OFFSET, GENERAL_PT,
-					 FILL_DEST + job->first * SZ_4K, target->dma_addr,
-					 SGX_MMU_PTE_VALID);
-		if (!err && job->count == 1) {
-			err = plus_fill_one(sdev, cpu, target->vaddr, job->first, 1 + job->first, &verified);
-			if (!err && !verified)
-				err = -EIO;
-		} else if (!err) {
-			memset(target->vaddr + SZ_4K, 0xc3, SZ_4K);
-			err = plus_fill_pair(sdev, cpu, dma, target);
-		}
+		err = plus_client_execute(job);
 		drm_dev_exit(idx);
 	}
 	if (!err && !job->first && job->count == 1)
@@ -1184,6 +1277,8 @@ static void plus_client_fill_work(struct work_struct *work)
 	dma_fence_signal(job->fence);
 	dma_fence_end_signalling(cookie);
 	dma_fence_put(job->fence);
+	drm_gem_object_put(&job->target->base);
+	drm_dev_put(&sdev->base);
 	kfree(job);
 }
 
@@ -1198,7 +1293,7 @@ int pvrsgx_sgx531_ioctl_fill(struct drm_device *drm, void *data, struct drm_file
 	struct dma_fence *fence;
 	unsigned int first = args->first;
 	unsigned int count = args->count ?: 2;
-	size_t bytes = count * SZ_4K;
+	u8 slots;
 	int idx, err;
 
 	if (args->count > 1 || first > 1 || (first && count != 1))
@@ -1209,9 +1304,7 @@ int pvrsgx_sgx531_ioctl_fill(struct drm_device *drm, void *data, struct drm_file
 		return -ENOENT;
 	target = to_drm_gem_dma_obj(obj);
 	err = -EINVAL;
-	if (obj->size != bytes || !target->vaddr ||
-	    !IS_ALIGNED(target->dma_addr, SZ_4K) ||
-	    target->dma_addr > U32_MAX - (bytes - 1))
+	if (obj->size != count * SZ_4K || !target->vaddr || obj->import_attach)
 		goto put_obj;
 	syncobj = drm_syncobj_find(file, args->syncobj);
 	if (!syncobj) {
@@ -1224,13 +1317,13 @@ int pvrsgx_sgx531_ioctl_fill(struct drm_device *drm, void *data, struct drm_file
 		goto put_syncobj;
 	}
 	mutex_lock(&sdev->sgx531_submit_lock);
-	if (sdev->sgx531_retained_targets[first] ||
-	    (first && (!smp_load_acquire(&sdev->sgx531_first_fill_done) ||
-		       sdev->sgx531_retained_targets[0] == target))) {
+	slots = count == 2 ? GENMASK(1, 0) : BIT(first);
+	if ((sdev->sgx531_fill_slots & slots) ||
+	    (first && !smp_load_acquire(&sdev->sgx531_first_fill_done))) {
 		err = -EBUSY;
 		goto unlock;
 	}
-	job = kzalloc_obj(*job);
+	job = kzalloc(struct_size(job, snapshot, count), GFP_KERNEL);
 	if (!job) {
 		err = -ENOMEM;
 		goto unlock;
@@ -1243,10 +1336,10 @@ int pvrsgx_sgx531_ioctl_fill(struct drm_device *drm, void *data, struct drm_file
 	}
 	drm_syncobj_replace_fence(syncobj, fence);
 
-	/* Retain the backing even if publication or completion is uncertain. */
+	/* Consume private slots even on failure. Only the worker needs the BO. */
+	sdev->sgx531_fill_slots |= slots;
 	drm_gem_object_get(obj);
 	drm_dev_get(drm);
-	sdev->sgx531_retained_targets[first] = target;
 	INIT_WORK(&job->work, plus_client_fill_work);
 	job->sdev = sdev;
 	job->target = target;
@@ -1264,6 +1357,7 @@ put_obj:
 	drm_gem_object_put(obj);
 	return err;
 }
+#endif
 
 static int plus_start(struct pvrsgx_device *sdev, bool replay)
 {
@@ -1278,7 +1372,7 @@ static int plus_start(struct pvrsgx_device *sdev, bool replay)
 	cpu = dma_alloc_coherent(dev, PLUS_BYTES, &dma, GFP_KERNEL);
 	if (!cpu)
 		return -ENOMEM;
-	if (!dma || !IS_ALIGNED(dma, SZ_4K) || dma > U32_MAX - PLUS_BYTES) {
+	if (!dma || !IS_ALIGNED(dma, SZ_4K) || dma > U32_MAX - (PLUS_BYTES - 1)) {
 		err = -ERANGE;
 		goto free;
 	}
@@ -1293,10 +1387,18 @@ static int plus_start(struct pvrsgx_device *sdev, bool replay)
 			goto free;
 	}
 	if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL)) {
-		target = drm_gem_dma_create(&sdev->base, (2 + PLUS_REMAP) * SZ_4K);
+		size_t bytes = (2 + PLUS_REMAP) * SZ_4K;
+
+		target = drm_gem_dma_create(&sdev->base, bytes);
 		if (IS_ERR(target)) {
 			err = PTR_ERR(target);
 			goto free;
+		}
+		/* Cover the live leaf and optional replacement before publication. */
+		if (!IS_ALIGNED(target->dma_addr, SZ_4K) ||
+		    target->dma_addr > U32_MAX - (bytes - 1)) {
+			err = -ERANGE;
+			goto put_target;
 		}
 		err = plus_fill_stage(dev, cpu, dma, target->dma_addr, target->dma_addr + SZ_4K);
 		if (err)
@@ -1344,7 +1446,7 @@ static int plus_start(struct pvrsgx_device *sdev, bool replay)
 			err = plus_fill(sdev, cpu, dma, target, replay);
 	}
 	if (published) {
-		if (target)
+		if (target || IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL))
 			drm_dev_get(&sdev->base);
 		if (replay) {
 			sdev->sgx531_replay_root = cpu;
@@ -1356,7 +1458,7 @@ static int plus_start(struct pvrsgx_device *sdev, bool replay)
 			sdev->sgx531_retained_root = cpu;
 			sdev->sgx531_retained_dma = dma;
 			if (target)
-				sdev->sgx531_retained_targets[0] = target;
+				sdev->sgx531_retained_target = target;
 			dev_info(dev, "SGX531 PLUS retained stock firmware, root %pad result %d\n",
 				 &dma, err);
 		}

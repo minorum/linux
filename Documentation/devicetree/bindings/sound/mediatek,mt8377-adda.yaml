@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/mediatek,mt8377-adda.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8377 analog audio codec
+
+maintainers:
+  - Michal Andrzejczak <mit.mis@gmail.com>
+
+description: |
+  Integrated analog audio and microphone bias controls on the AP
+  interface of the MT8377 baseband.
+
+properties:
+  compatible:
+    const: mediatek,mt8377-adda
+
+  reg:
+    maxItems: 1
+
+  va2-supply:
+    description: Shared 2.5 V analog supply
+
+  "#sound-dai-cells":
+    const: 0
+
+required:
+  - compatible
+  - reg
+  - va2-supply
+  - "#sound-dai-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    audio-codec@d1140100 {
+        compatible = "mediatek,mt8377-adda";
+        reg = <0xd1140100 0x3c8>;
+        va2-supply = <&va2>;
+        #sound-dai-cells = <0>;
+    };
+...

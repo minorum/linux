@@ -117,7 +117,6 @@ struct transfer_owner {
 	dma_addr_t dma;
 	bool published;
 	bool output_verified;
-	bool stop_verified;
 };
 
 struct transfer_observation {
@@ -297,11 +296,6 @@ static bool transfer_activity_pair(const struct firmware *blob)
 static bool transfer_use_triangle(const struct firmware *blob)
 {
 	return get_unaligned_le32(transfer_initial(blob, TRANSFER_COMPLETION) + 0x200) == 0xba7e05d1;
-}
-
-static bool transfer_can_release(const struct transfer_owner *owner)
-{
-	return !owner->published || (owner->output_verified && owner->stop_verified);
 }
 
 /* Output and the independent PBE/token witnesses are never a stop receipt. */
@@ -1618,9 +1612,9 @@ int pvrsgx_sgx531_prepare_pixels(struct pvrsgx_device *sdev)
 		err = transfer_run_once(sdev, &owner, blob);
 	else if (!err)
 		dev_info(dev, "SGX531 16x16 transfer record and nine leaves staged; root unpublished\n");
-	if (transfer_can_release(&owner))
+	if (!owner.published) {
 		dma_free_coherent(dev, owner.bytes, owner.cpu, owner.dma);
-	else {
+	} else {
 		sdev->sgx531_retained_root = owner.cpu;
 		sdev->sgx531_retained_dma = owner.dma;
 		dev_info(dev, "SGX531 transfer root %pad retains DMA and power (result %d)\n",

@@ -761,4 +761,8 @@ int mmc_send_abort_tuning(struct mmc_host *host, u32 opcode);
 int mmc_get_ext_csd(struct mmc_card *card, u8 **new_ext_csd);
 int mmc_read_tuning(struct mmc_host *host, unsigned int blksz, unsigned int blocks);
 
+#ifdef CONFIG_MMC_PM_KUNIT_TEST
+int mmc_pm_test_dma_complete(struct mmc_data *data);
+#endif
+
 #endif /* LINUX_MMC_HOST_H */

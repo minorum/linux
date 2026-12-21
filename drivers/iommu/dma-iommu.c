@@ -1107,6 +1107,19 @@ int iommu_dma_mmap_noncontiguous(struct device *dev, struct vm_area_struct *vma,
 	return vm_map_pages(vma, sgt_handle(sgt)->pages, count);
 }
 
+static bool iommu_dma_get_phys(struct device *dev, dma_addr_t addr,
+			       phys_addr_t *phys)
+{
+	struct iommu_domain *domain = iommu_get_dma_domain(dev);
+
+	*phys = iommu_iova_to_phys(domain, addr);
+	/*
+	 * A mapping to physical address zero and a hole both return zero.
+	 * Query a nonzero offset in the same granule to distinguish them.
+	 */
+	return likely(*phys) || iommu_iova_to_phys(domain, addr | 1) == 1;
+}
+
 void iommu_dma_sync_single_for_cpu(struct device *dev, dma_addr_t dma_handle,
 		size_t size, enum dma_data_direction dir)
 {
@@ -1115,7 +1128,9 @@ void iommu_dma_sync_single_for_cpu(struct device *dev, dma_addr_t dma_handle,
 	if (dev_is_dma_coherent(dev) && !dev_use_swiotlb(dev, size, dir))
 		return;
 
-	phys = iommu_iova_to_phys(iommu_get_dma_domain(dev), dma_handle);
+	if (WARN_ON(!iommu_dma_get_phys(dev, dma_handle, &phys)))
+		return;
+
 	if (!dev_is_dma_coherent(dev)) {
 		arch_sync_dma_for_cpu(phys, size, dir);
 		arch_sync_dma_flush();
@@ -1132,7 +1147,9 @@ void iommu_dma_sync_single_for_device(struct device *dev, dma_addr_t dma_handle,
 	if (dev_is_dma_coherent(dev) && !dev_use_swiotlb(dev, size, dir))
 		return;
 
-	phys = iommu_iova_to_phys(iommu_get_dma_domain(dev), dma_handle);
+	if (WARN_ON(!iommu_dma_get_phys(dev, dma_handle, &phys)))
+		return;
+
 	swiotlb_sync_single_for_device(dev, phys, size, dir);
 
 	if (!dev_is_dma_coherent(dev)) {
@@ -1271,8 +1288,7 @@ void iommu_dma_unmap_phys(struct device *dev, dma_addr_t dma_handle,
 		return;
 	}
 
-	phys = iommu_iova_to_phys(iommu_get_dma_domain(dev), dma_handle);
-	if (WARN_ON(!phys))
+	if (WARN_ON(!iommu_dma_get_phys(dev, dma_handle, &phys)))
 		return;
 
 	if (!(attrs & DMA_ATTR_SKIP_CPU_SYNC) && !dev_is_dma_coherent(dev)) {
@@ -1616,7 +1632,7 @@ static void __iommu_dma_free(struct device *dev, size_t size, void *cpu_addr)
 	struct page *page = NULL, **pages = NULL;
 
 	/* Non-coherent atomic allocation? Easy */
-	if (IS_ENABLED(CONFIG_DMA_DIRECT_REMAP) &&
+	if (IS_ENABLED(CONFIG_IOMMU_DMA_USE_POOL) &&
 	    dma_free_from_pool(dev, cpu_addr, alloc_size))
 		return;
 
@@ -1706,7 +1722,7 @@ void *iommu_dma_alloc(struct device *dev, size_t size, dma_addr_t *handle,
 					     node);
 	}
 
-	if (IS_ENABLED(CONFIG_DMA_DIRECT_REMAP) &&
+	if (IS_ENABLED(CONFIG_IOMMU_DMA_USE_POOL) &&
 	    !gfpflags_allow_blocking(gfp) && !coherent) {
 		page = dma_alloc_from_pool(dev, PAGE_ALIGN(size), &cpu_addr,
 					   gfp, attrs, NULL);
@@ -2097,10 +2113,8 @@ static void iommu_dma_iova_unlink_range_slow(struct device *dev,
 		phys_addr_t phys;
 		size_t len;
 
-		phys = iommu_iova_to_phys(domain, addr);
-		if (WARN_ON(!phys))
-			/* Something very horrible happen here */
-			return;
+		if (WARN_ON(!iommu_dma_get_phys(dev, addr, &phys)))
+			break;
 
 		len = min_t(size_t,
 			end - addr, iovad->granule - iova_start_pad);
@@ -2226,6 +2240,9 @@ void iommu_setup_dma_ops(struct device *dev, struct iommu_domain *domain)
 		dev->iommu->pci_32bit_workaround = !iommu_dma_forcedac;
 
 	dma_iommu = iommu_is_dma_domain(domain);
+	/* Firmware masters may need a handoff even on a normal boot. */
+	if (dma_iommu && dev->iommu->attach_deferred)
+		static_branch_enable(&iommu_deferred_attach_enabled);
 	dev_assign_dma_iommu(dev, dma_iommu);
 	if (dma_iommu && iommu_dma_init_domain(domain, dev))
 		goto out_err;

@@ -11,13 +11,34 @@ config COMMON_CLK_MEDIATEK
 	help
 	  MediaTek SoCs' clock support.
 
+config COMMON_CLK_MEDIATEK_RESET_KUNIT_TEST
+	bool "MediaTek reset controller KUnit tests" if !KUNIT_ALL_TESTS
+	depends on COMMON_CLK_MEDIATEK=y && ARM && PM && OF && KUNIT=y
+	select REGMAP_MMIO
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise reset line translation, status checking and runtime PM
+	  with a private register image and test device.
+
 config COMMON_CLK_MT8377
-	bool "MediaTek MT8377 bus and PWM clocks"
+	bool "MediaTek MT8377 infrastructure, peripheral and PLL clocks"
 	depends on OF
 	select COMMON_CLK_MEDIATEK
 	select MFD_SYSCON
+	select REGMAP_MMIO
 	help
-	  Read the inherited MAINPLL and AXI configuration and provide PWM clocks.
+	  Provide the APMIXEDSYS, INFRACFG and PERICFG clocks and independent
+	  reset lines. Shared system PLLs are read back without retuning them.
+
+config COMMON_CLK_MT8377_KUNIT_TEST
+	bool "KUnit checks for MT8377 clock outputs and gated selectors"
+	depends on COMMON_CLK_MT8377 && ARM && KUNIT=y && KUNIT_DEBUGFS && !KUNIT_AUTORUN_ENABLED
+	select REGMAP_MMIO
+	help
+	  Exercise the clock framework on the inactive MSDC2 selector
+	  and unused PLL outputs. Use the on-chip frequency meter to
+	  check the output clocks. Check CPU dividers, the DDR clock and
+	  sparse reset indices separately. For manual tests only.
 
 config COMMON_CLK_MT8377_MIPI
 	tristate "MediaTek MT8377 MIPI TX PLL"
@@ -32,8 +53,10 @@ config COMMON_CLK_MT8377_MMSYS
 	depends on OF
 	select COMMON_CLK_MEDIATEK
 	select MFD_SYSCON
+	select MEMORY
+	select MTK_SMI
 	help
-	  Support clock gates used by the MT8377 DPI, SMI LARB1 and GPU blocks.
+	  Control the MMSYS, MMSYS2 and audio clocks, SMI arbiters and GPU gates.
 
 config COMMON_CLK_MEDIATEK_FHCTL
 	bool "clock driver for MediaTek FHCTL hardware control"

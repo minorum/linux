@@ -6,6 +6,7 @@ config DRM_POWERVR_SGX_SHARED
 	depends on DRM && MMU && PAGE_SIZE_4KB && (X86 || ARM || COMPILE_TEST)
 	depends on PCI || (OF && PM)
 	depends on !DRM_POWERVR_SGX
+	select DEVFREQ_GOV_PERFORMANCE if ARCH_MEDIATEK && PM_DEVFREQ
 	select DRM_EXEC
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_GPUVM
@@ -72,8 +73,8 @@ config DRM_POWERVR_SGX_SHARED_SGX531_IDLE_ROOT_TEST
 	help
 	  In a RAM test kernel, publish and detach an empty directory with the
 	  SGX531 functional blocks held in reset. No event or task is kicked.
-	  If readback fails after reset begins, the test retains its backing
-	  and power until the end of that boot. Do not reboot in that state.
+	  Once register programming starts the test retains the DMA backing
+	  and power even after successful detachment. Do not warm reboot.
 
 config DRM_POWERVR_SGX_SHARED_SGX531_MFG_CLOCK_TEST
 	bool "Test rootless MT8377 SGX531 clock-control restore"
@@ -92,7 +93,7 @@ config DRM_POWERVR_SGX_SHARED_SGX531_KICK2_TEST
 	help
 	  Add one translated KICK2 task to the idle-root checkpoint. The two
 	  mapped pages are read-only and the task writes only a disabled timer
-	  value before ending. A timeout or cleanup mismatch retains backing.
+	  value before ending. The same retention rules apply on every result.
 
 config DRM_POWERVR_SGX_SHARED_SGX531_CCB_PREP
 	bool "Prepare the SGX531 Host Control package without launching it"
@@ -110,9 +111,9 @@ config DRM_POWERVR_SGX_SHARED_SGX531_CCB_RUN
 	select CRYPTO_LIB_SHA256
 	help
 	  Enable one diagnostic bootstrap and one PROCESS_QUEUES command
-	  using the exact authored fixture. An uncertain stop keeps the
-	  DMA backing, runtime-power reference and clocks owned. This is a
-	  RAM test option without DRM registration.
+	  using the exact authored fixture. Publication pins the DMA backing,
+	  runtime-power reference and clocks even after command completion.
+	  This RAM test does not register DRM. Do not warm reboot.
 
 config DRM_POWERVR_SGX_SHARED_SGX531_CCB_REPEAT
 	bool "Run two SGX531 PROCESS_QUEUES commands on one root"
@@ -129,7 +130,7 @@ config DRM_POWERVR_SGX_SHARED_SGX531_FIRST_PIXELS_PREP
 	depends on !DRM_POWERVR_SGX_SHARED_SGX531_LOCK_PROBE
 	depends on !DRM_POWERVR_SGX_SHARED_SGX531_CCB_REPEAT
 	help
-	  After the finite CCB checkpoint retires, stage the authored 16x16
+	  After the finite CCB command completes, stage the authored 16x16
 	  transfer and its separate private mappings. The raster root stays
 	  unpublished, and no raster command is launched.
 
@@ -140,7 +141,7 @@ config DRM_POWERVR_SGX_SHARED_SGX531_LOCK_PROBE
 	help
 	  Replace the finite command checkpoint payload with the exact authored
 	  two-entrant probe. The holder polls a host gate for a bounded number
-	  of iterations. An ambiguous result retains the DMA and power owner.
+	  of iterations. Publication retains DMA and power on every result.
 
 config DRM_POWERVR_SGX_SHARED_SGX531_FIRST_PIXELS_RUN
 	bool "Attempt the SGX531 GPU-issued first-pixels transfer once"
@@ -425,9 +426,10 @@ config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_CLIENT_FILL
 	depends on !DRM_POWERVR_SGX_SHARED_SGX531_PLUS_FILL
 	depends on !DRM_POWERVR_SGX_SHARED_SGX531_PLUS_TA_ENQUEUE
 	help
-	  Allow a render client to submit the two fixed guarded fills into
-	  its GEM buffer, returning completion through a DRM sync object.
-	  Each of the two target slots is used once until reuse is qualified.
+	  Render the two fixed guarded fills into private one-shot pages.
+	  Copy a validated result into the client GEM buffer and signal a
+	  DRM sync object. Keep all GPU mappings and backing until safe
+	  retirement can be established.
 
 config DRM_POWERVR_SGX_SHARED_SGX531_PLUS_LIVE_LEAF
 	bool "Test a first-use SGX531 GEM leaf with stock firmware running"

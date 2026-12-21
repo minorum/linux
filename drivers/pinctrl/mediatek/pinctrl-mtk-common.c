@@ -878,6 +878,9 @@ static int mtk_gpio_to_irq(struct gpio_chip *chip, unsigned offset)
 	const struct mtk_desc_pin *pin;
 	unsigned long eint_n;
 
+	if (!pctl->eint || !pctl->eint->domain)
+		return -ENXIO;
+
 	pin = pctl->devdata->pins + offset;
 	if (pin->eint.eintnum == NO_EINT_SUPPORT)
 		return -EINVAL;
@@ -895,7 +898,8 @@ static int mtk_gpio_set_config(struct gpio_chip *chip, unsigned offset,
 	unsigned long eint_n;
 	u32 debounce;
 
-	if (pinconf_to_config_param(config) != PIN_CONFIG_INPUT_DEBOUNCE)
+	if (pinconf_to_config_param(config) != PIN_CONFIG_INPUT_DEBOUNCE ||
+	    !pctl->eint || !pctl->eint->domain)
 		return -ENOTSUPP;
 
 	pin = pctl->devdata->pins + offset;
@@ -925,14 +929,14 @@ static int mtk_eint_suspend(struct device *device)
 {
 	struct mtk_pinctrl *pctl = dev_get_drvdata(device);
 
-	return mtk_eint_do_suspend(pctl->eint);
+	return pctl->eint ? mtk_eint_do_suspend(pctl->eint) : 0;
 }
 
 static int mtk_eint_resume(struct device *device)
 {
 	struct mtk_pinctrl *pctl = dev_get_drvdata(device);
 
-	return mtk_eint_do_resume(pctl->eint);
+	return pctl->eint ? mtk_eint_do_resume(pctl->eint) : 0;
 }
 
 EXPORT_GPL_DEV_SLEEP_PM_OPS(mtk_eint_pm_ops) = {

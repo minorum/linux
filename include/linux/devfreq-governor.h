@@ -33,9 +33,12 @@
  *   : This governor is never changeable to other governors.
  * - DEVFREQ_GOV_FLAG_IRQ_DRIVEN
  *   : The devfreq won't schedule the work for this governor.
+ * - DEVFREQ_GOV_FLAG_NEEDS_STATS
+ *   : This governor requires a profile with get_dev_status().
  */
 #define DEVFREQ_GOV_FLAG_IMMUTABLE			BIT(0)
 #define DEVFREQ_GOV_FLAG_IRQ_DRIVEN			BIT(1)
+#define DEVFREQ_GOV_FLAG_NEEDS_STATS			BIT(2)
 
 /*
  * Definition of governor attribute flags except for common sysfs attributes

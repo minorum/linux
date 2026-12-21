@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/mediatek,mt8377-thermal.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8377 analog die temperature sensors
+
+maintainers:
+  - Michal Andrzejczak <mit.mis@gmail.com>
+
+description:
+  The temperature selector is part of APMIXEDSYS. Its two inputs
+  share an output buffer on channel 5 of the auxiliary ADC. Software
+  samples the inputs directly with the thermal sequencer disabled.
+
+allOf:
+  - $ref: thermal-sensor.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt8377-thermal
+
+  '#thermal-sensor-cells':
+    description: Sensor 0 is the CPU and sensor 1 is the analog block.
+    const: 1
+
+  io-channels:
+    maxItems: 1
+    description: Internal temperature output on auxiliary ADC channel 5.
+
+  nvmem-cells:
+    items:
+      - description: Factory reference, temperature and signed slope trim
+      - description: ADC offset trim
+      - description: ADC gain trim
+      - description: Flag enabling sensor slope trim
+
+  nvmem-cell-names:
+    items:
+      - const: sensor
+      - const: adc-offset
+      - const: adc-gain
+      - const: use-slope
+
+required:
+  - compatible
+  - '#thermal-sensor-cells'
+  - io-channels
+  - nvmem-cells
+  - nvmem-cell-names
+
+unevaluatedProperties: false

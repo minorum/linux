@@ -29,6 +29,16 @@ menuconfig PM_DEVFREQ
 
 if PM_DEVFREQ
 
+config DEVFREQ_POLICY_KUNIT_TEST
+	bool "Devfreq governor KUnit tests" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && PM_DEVFREQ=y
+	depends on DEVFREQ_GOV_SIMPLE_ONDEMAND=y && DEVFREQ_GOV_PERFORMANCE=y
+	depends on DEVFREQ_GOV_POWERSAVE=y
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise governor selection and rollback, PM QoS bounds and
+	  nested suspend and resume on a private devfreq device.
+
 comment "DEVFREQ Governors"
 
 config DEVFREQ_GOV_SIMPLE_ONDEMAND

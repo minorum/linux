@@ -32,6 +32,7 @@ allOf:
         mediatek,have-pmic: false
     else:
       properties:
+        resets: false
         reg:
           minItems: 2
         clocks:
@@ -97,6 +98,10 @@ properties:
 
   interrupts:
     maxItems: 1
+
+  resets:
+    maxItems: 1
+    description: Dedicated FIFO controller reset
 
   clocks:
     minItems: 1

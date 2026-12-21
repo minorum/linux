@@ -161,6 +161,35 @@ static bool mtk_cg_uses_hwv(const struct clk_ops *ops)
 	return false;
 }
 
+/*
+ * A shared active-low gate has no safe AP-only enable or disable sequence.
+ * A consumer can check the handoff and take a CCF reference without
+ * acquiring the right to switch off the remote user's clock.
+ */
+static int mtk_cg_readonly_prepare(struct clk_hw *hw)
+{
+	struct mtk_clk_gate *cg = to_mtk_clk_gate(hw);
+	u32 val;
+	int ret;
+
+	ret = regmap_read(cg->regmap, cg->gate->regs->sta_ofs, &val);
+	if (ret)
+		return ret;
+
+	return val & BIT(cg->gate->shift) ? -EHOSTDOWN : 0;
+}
+
+static int mtk_cg_readonly_enabled(struct clk_hw *hw)
+{
+	return !mtk_cg_readonly_prepare(hw);
+}
+
+const struct clk_ops mtk_clk_gate_ops_readonly = {
+	.prepare = mtk_cg_readonly_prepare,
+	.is_enabled = mtk_cg_readonly_enabled,
+};
+EXPORT_SYMBOL_GPL(mtk_clk_gate_ops_readonly);
+
 const struct clk_ops mtk_clk_gate_ops_setclr = {
 	.is_enabled	= mtk_cg_bit_is_cleared,
 	.enable		= mtk_cg_enable,
@@ -217,7 +246,9 @@ static struct clk_hw *mtk_clk_register_gate(struct device *dev,
 		return ERR_PTR(-ENOMEM);
 
 	init.name = gate->name;
-	init.flags = gate->flags | CLK_SET_RATE_PARENT;
+	init.flags = gate->flags;
+	if (gate->ops != &mtk_clk_gate_ops_readonly)
+		init.flags |= CLK_SET_RATE_PARENT;
 	init.parent_names = gate->parent_name ? &gate->parent_name : NULL;
 	init.num_parents = gate->parent_name ? 1 : 0;
 	init.ops = gate->ops;

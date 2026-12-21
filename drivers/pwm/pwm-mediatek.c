@@ -17,6 +17,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 
@@ -477,6 +478,7 @@ static int pwm_mediatek_probe(struct platform_device *pdev)
 	struct pwm_chip *chip;
 	struct pwm_mediatek_chip *pc;
 	const struct pwm_mediatek_of_data *soc;
+	struct reset_control *rst;
 	unsigned int i;
 	int ret;
 
@@ -519,6 +521,16 @@ static int pwm_mediatek_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, ret,
 					     "Failed to lock clock rate for %s\n", name);
 	}
+
+	/* All outputs share one reset. Preserve any running waveforms. */
+	rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
+	if (IS_ERR(rst))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rst), "failed to get PWM reset\n");
+
+	ret = reset_control_status(rst);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret < 0 ? ret : -EBUSY,
+				     "PWM reset state unavailable or asserted\n");
 
 	ret = pwm_mediatek_init_used_clks(pc);
 	if (ret)

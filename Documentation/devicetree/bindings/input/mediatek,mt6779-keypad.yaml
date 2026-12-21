@@ -12,6 +12,18 @@ maintainers:
 allOf:
   - $ref: input.yaml#
   - $ref: /schemas/input/matrix-keymap.yaml#
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt8377-keypad
+    then:
+      properties:
+        keypad,num-rows:
+          maximum: 8
+        keypad,num-columns:
+          maximum: 8
+        mediatek,keys-per-group:
+          const: 1
 
 description: |
   Mediatek's Keypad controller is used to interface a SoC with a matrix-type
@@ -24,6 +36,7 @@ properties:
   compatible:
     oneOf:
       - const: mediatek,mt6779-keypad
+      - const: mediatek,mt8377-keypad
       - items:
           - enum:
               - mediatek,mt6572-keypad

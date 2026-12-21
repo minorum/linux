@@ -399,6 +399,19 @@ config BT_ATH3K
 	  Say Y here to compile support for "Atheros firmware download driver"
 	  into the kernel or say M to compile it as module (ath3k).
 
+config BT_MT6628
+	tristate "MediaTek MT6628 Bluetooth over STP"
+	depends on PWRSEQ_MT6628
+	select FW_LOADER
+	select CRYPTO_LIB_SHA256
+	help
+	  Bluetooth HCI transport for the MT6628 combo chip. The MMC
+	  power sequencer owns the UART, patch and shared power controls.
+	  Controller calibration requires separate configuration.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called btmt6628.
+
 config BT_MTKSDIO
 	tristate "MediaTek HCI SDIO driver"
 	depends on MMC

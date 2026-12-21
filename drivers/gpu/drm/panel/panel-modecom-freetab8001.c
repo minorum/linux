@@ -15,7 +15,7 @@ struct freetab_panel {
 };
 
 static const struct drm_display_mode freetab_mode = {
-	.clock = 69333,
+	.clock = 71500,
 	.hdisplay = 1024,
 	.hsync_start = 1024 + 40,
 	.hsync_end = 1024 + 40 + 128,

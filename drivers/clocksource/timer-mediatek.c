@@ -344,7 +344,8 @@ static int mtk_gpt_init(struct platform_device *pdev)
 	if (of_machine_is_compatible("mediatek,mt6572") ||
 	    of_machine_is_compatible("mediatek,mt6580") ||
 	    of_machine_is_compatible("mediatek,mt6582") ||
-	    of_machine_is_compatible("mediatek,mt6592")) {
+	    of_machine_is_compatible("mediatek,mt6592") ||
+	    of_machine_is_compatible("mediatek,mt8377")) {
 		gpt_sched_reg = timer_of_base(&to) + GPT_CNT_REG(TIMER_CLK_SRC);
 		sched_clock_register(mtk_gpt_read_sched_clock, 32,
 				     timer_of_rate(&to));

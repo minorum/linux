@@ -248,6 +248,13 @@ out:
 }
 EXPORT_SYMBOL(devfreq_update_status);
 
+static bool devfreq_governor_supported(const struct devfreq *df,
+				       const struct devfreq_governor *governor)
+{
+	return !IS_SUPPORTED_FLAG(governor->flags, NEEDS_STATS) ||
+		df->profile->get_dev_status;
+}
+
 /**
  * find_devfreq_governor() - find devfreq governor from name
  * @name:	name of the governor
@@ -942,6 +949,11 @@ struct devfreq *devfreq_add_device(struct device *dev,
 		goto err_init;
 	}
 
+	if (!devfreq_governor_supported(devfreq, governor)) {
+		err = -EINVAL;
+		goto err_init;
+	}
+
 	devfreq->governor = governor;
 	err = devfreq->governor->event_handler(devfreq, DEVFREQ_GOV_START,
 						NULL);
@@ -1390,7 +1402,7 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
 	struct devfreq *df = to_devfreq(dev);
-	int ret;
+	int ret, start_ret;
 	char str_governor[DEVFREQ_NAME_LEN + 1];
 	const struct devfreq_governor *governor, *prev_governor;
 
@@ -1410,8 +1422,9 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 	if (df->governor == governor) {
 		ret = 0;
 		goto out;
-	} else if (IS_SUPPORTED_FLAG(df->governor->flags, IMMUTABLE)
-		|| IS_SUPPORTED_FLAG(governor->flags, IMMUTABLE)) {
+	} else if (IS_SUPPORTED_FLAG(df->governor->flags, IMMUTABLE) ||
+		   IS_SUPPORTED_FLAG(governor->flags, IMMUTABLE) ||
+		   !devfreq_governor_supported(df, governor)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1434,10 +1447,10 @@ start_new_governor:
 	 */
 	prev_governor = df->governor;
 	df->governor = governor;
-	ret = df->governor->event_handler(df, DEVFREQ_GOV_START, NULL);
-	if (ret) {
+	start_ret = df->governor->event_handler(df, DEVFREQ_GOV_START, NULL);
+	if (start_ret) {
 		dev_warn(dev, "%s: Governor %s not started(%d)\n",
-			 __func__, df->governor->name, ret);
+			 __func__, df->governor->name, start_ret);
 
 		/* Restore previous governor */
 		df->governor = prev_governor;
@@ -1459,6 +1472,9 @@ start_new_governor:
 	 * the new governor, restore the sysfs files of previous governor.
 	 */
 	ret = sysfs_update_group(&df->dev.kobj, &gov_attr_group);
+	/* A successful rollback must not hide a rejected change. */
+	if (!ret)
+		ret = start_ret;
 
 out:
 	mutex_unlock(&devfreq_list_lock);
@@ -1493,7 +1509,8 @@ static ssize_t available_governors_show(struct device *d,
 		struct devfreq_governor *governor;
 
 		list_for_each_entry(governor, &devfreq_governor_list, node) {
-			if (IS_SUPPORTED_FLAG(governor->flags, IMMUTABLE))
+			if (IS_SUPPORTED_FLAG(governor->flags, IMMUTABLE) ||
+			    !devfreq_governor_supported(df, governor))
 				continue;
 			count += scnprintf(&buf[count], (PAGE_SIZE - count - 2),
 					   "%s ", governor->name);
@@ -2270,3 +2287,7 @@ void devm_devfreq_unregister_notifier(struct device *dev,
 			       devm_devfreq_dev_match, devfreq));
 }
 EXPORT_SYMBOL(devm_devfreq_unregister_notifier);
+
+#ifdef CONFIG_DEVFREQ_POLICY_KUNIT_TEST
+#include "devfreq-test.c"
+#endif

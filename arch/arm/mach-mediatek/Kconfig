@@ -19,6 +19,20 @@ config MACH_MT6572
 	bool "MediaTek MT6572 SoCs support"
 	default ARCH_MEDIATEK
 
+config MACH_MT6577
+	bool "MediaTek MT6577 and MT8377 SoCs support"
+	default ARCH_MEDIATEK
+	select ARM_ERRATA_754322
+	select ARM_ERRATA_764369 if SMP
+	select ARM_ERRATA_775420
+	select HAVE_ARM_SCU if SMP
+	select HAVE_ARM_TWD if SMP
+	help
+	  Enable the dual Cortex-A9 CPU startup protocol on MT6577 and
+	  MT8377. CPU1 starts through the ROM exchange registers while
+	  the boot ROM is powered, or the programmable boot address
+	  otherwise. Hotplug controls its NEON and SRAM power state.
+
 config MACH_MT6582
 	bool "MediaTek MT6582 SoCs support"
 	default ARCH_MEDIATEK

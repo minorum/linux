@@ -356,6 +356,18 @@ config DMARD06
 	  To compile this driver as a module, choose M here: the
 	  module will be called dmard06.
 
+config DMARD08
+	tristate "Domintech DMARD08 3-axis accelerometer"
+	depends on I2C
+	select IIO_BUFFER
+	select IIO_TRIGGERED_BUFFER
+	help
+	  Say yes here for I2C support for the Domintech DMARD08
+	  accelerometer with integrated temperature sensor.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called dmard08.
+
 config DMARD09
 	tristate "Domintech DMARD09 3-axis Accelerometer Driver"
 	depends on I2C

@@ -2819,6 +2819,23 @@ static int musb_suspend(struct device *dev)
 		return ret;
 	}
 
+	/*
+	 * A peripheral that cannot service an active host during system
+	 * sleep needs a fresh attach after context restore. Drop the
+	 * pull-up before saving POWER. Preserve a suspended wake link.
+	 */
+	if ((musb->ops->quirks & MUSB_G_DISCONNECT_ON_SUSPEND) &&
+	    musb->port_mode == MUSB_PERIPHERAL && musb->g.connected &&
+	    !musb->g.deactivated && (!musb->is_suspended || !device_may_wakeup(dev))) {
+		ret = usb_gadget_disconnect(&musb->g);
+		if (ret) {
+			pm_runtime_put_autosuspend(dev);
+			return ret;
+		}
+		flush_delayed_work(&musb->gadget_work);
+		musb->reconnect_on_resume = true;
+	}
+
 	musb_platform_disable(musb);
 	musb_disable_interrupts(musb);
 
@@ -2902,6 +2919,13 @@ static int musb_resume(struct device *dev)
 		dev_err(musb->controller, "resume work failed with %i\n",
 			error);
 	spin_unlock_irqrestore(&musb->lock, flags);
+
+	if (musb->reconnect_on_resume) {
+		musb->reconnect_on_resume = false;
+		error = usb_gadget_connect(&musb->g);
+		if (error)
+			dev_err(dev, "cannot reconnect peripheral: %d\n", error);
+	}
 
 	pm_runtime_put_autosuspend(dev);
 

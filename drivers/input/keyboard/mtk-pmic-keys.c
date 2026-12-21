@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/mfd/mt6323/registers.h>
+#include <linux/mfd/mt6329.h>
 #include <linux/mfd/mt6331/registers.h>
 #include <linux/mfd/mt6357/registers.h>
 #include <linux/mfd/mt6358/registers.h>
@@ -53,6 +54,8 @@ struct mtk_pmic_keys_regs {
 
 struct mtk_pmic_regs {
 	const struct mtk_pmic_keys_regs keys_regs[MTK_PMIC_MAX_KEY_COUNT];
+	const char *regmap_name;
+	const char *intsel_regmap_name;
 	u32 pmic_rst_reg;
 	u32 rst_lprst_mask; /* Long-press reset timeout bitmask */
 	bool key_release_irq;
@@ -78,6 +81,18 @@ static const struct mtk_pmic_regs mt6323_regs = {
 		0x4, MT6323_INT_MISC_CON, 0x8, MTK_PMIC_HOMEKEY_RST),
 	.pmic_rst_reg = MT6323_TOP_RST_MISC,
 	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
+};
+
+static const struct mtk_pmic_regs mt6329_regs = {
+	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6329_CHRSTATUS, BIT(3),
+				   MT6329_BANK1_INT2_RSV, BIT(4), 0),
+	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6329_OCSTATUS2, BIT(6),
+				   MT6329_BANK1_INT2_RSV, BIT(3), 0),
+	.regmap_name = "power",
+	.intsel_regmap_name = "bank1",
+	/* Leave the independent long-press reset on bank 1 untouched. */
 };
 
 static const struct mtk_pmic_regs mt6331_regs = {
@@ -141,12 +156,14 @@ struct mtk_pmic_keys_info {
 	int irq;
 	int irq_r; /* optional: release irq if different */
 	bool wakeup:1;
+	bool wake_armed:1;
 };
 
 struct mtk_pmic_keys {
 	struct input_dev *input_dev;
 	struct device *dev;
 	struct regmap *regmap;
+	struct regmap *intsel_regmap;
 	struct mtk_pmic_keys_info keys[MTK_PMIC_MAX_KEY_COUNT];
 };
 
@@ -207,7 +224,10 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 	struct mtk_pmic_keys_info *info = data;
 	u32 key_deb, pressed;
 
-	regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
+	if (regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb)) {
+		dev_err_ratelimited(info->keys->dev, "Failed to read key state\n");
+		return IRQ_HANDLED;
+	}
 
 	key_deb &= info->regs->deb_mask;
 
@@ -229,7 +249,7 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 
 	info->keys = keys;
 
-	ret = regmap_update_bits(keys->regmap, info->regs->intsel_reg,
+	ret = regmap_update_bits(keys->intsel_regmap, info->regs->intsel_reg,
 				 info->regs->intsel_mask,
 				 info->regs->intsel_mask);
 	if (ret < 0)
@@ -262,36 +282,56 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 	return 0;
 }
 
-static int mtk_pmic_keys_suspend(struct device *dev)
-{
-	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
-	int index;
-
-	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
-		if (keys->keys[index].wakeup) {
-			enable_irq_wake(keys->keys[index].irq);
-			if (keys->keys[index].irq_r > 0)
-				enable_irq_wake(keys->keys[index].irq_r);
-		}
-	}
-
-	return 0;
-}
-
 static int mtk_pmic_keys_resume(struct device *dev)
 {
 	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
 	int index;
 
 	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
-		if (keys->keys[index].wakeup) {
-			disable_irq_wake(keys->keys[index].irq);
-			if (keys->keys[index].irq_r > 0)
-				disable_irq_wake(keys->keys[index].irq_r);
-		}
+		struct mtk_pmic_keys_info *info = &keys->keys[index];
+
+		if (!info->wake_armed)
+			continue;
+		if (info->irq_r > 0)
+			disable_irq_wake(info->irq_r);
+		disable_irq_wake(info->irq);
+		info->wake_armed = false;
 	}
 
 	return 0;
+}
+
+static int mtk_pmic_keys_suspend(struct device *dev)
+{
+	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
+	int index, ret;
+
+	if (!device_may_wakeup(dev))
+		return 0;
+
+	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
+		struct mtk_pmic_keys_info *info = &keys->keys[index];
+
+		if (!info->wakeup)
+			continue;
+		ret = enable_irq_wake(info->irq);
+		if (ret)
+			goto err;
+		if (info->irq_r > 0) {
+			ret = enable_irq_wake(info->irq_r);
+			if (ret) {
+				disable_irq_wake(info->irq);
+				goto err;
+			}
+		}
+		info->wake_armed = true;
+	}
+
+	return 0;
+
+err:
+	mtk_pmic_keys_resume(dev);
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mtk_pmic_keys_pm_ops, mtk_pmic_keys_suspend,
@@ -304,6 +344,9 @@ static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
 	}, {
 		.compatible = "mediatek,mt6323-keys",
 		.data = &mt6323_regs,
+	}, {
+		.compatible = "mediatek,mt6329-keys",
+		.data = &mt6329_regs,
 	}, {
 		.compatible = "mediatek,mt6331-keys",
 		.data = &mt6331_regs,
@@ -322,13 +365,33 @@ static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
 };
 MODULE_DEVICE_TABLE(of, of_mtk_pmic_keys_match_tbl);
 
+static const char * const mtk_pmic_irqnames[] = { "powerkey", "homekey" };
+
+static int mtk_pmic_key_index(struct device_node *child, unsigned int position)
+{
+	const char *name;
+
+	if (!of_property_read_string(child, "interrupt-names", &name))
+		return match_string(mtk_pmic_irqnames, ARRAY_SIZE(mtk_pmic_irqnames), name);
+
+	if (of_node_name_eq(child, "power"))
+		return MTK_PMIC_PWRKEY_INDEX;
+	if (of_node_name_eq(child, "home"))
+		return MTK_PMIC_HOMEKEY_INDEX;
+
+	/* Legacy unnamed children are ordered power, home, even if disabled. */
+	if (position >= MTK_PMIC_MAX_KEY_COUNT)
+		return -EINVAL;
+	return position;
+}
+
 static int mtk_pmic_keys_probe(struct platform_device *pdev)
 {
-	int error, index = 0;
-	unsigned int keycount;
+	int error, index;
+	unsigned int position = 0;
+	bool wakeup = false;
 	struct mt6397_chip *pmic_chip = dev_get_drvdata(pdev->dev.parent);
 	struct device_node *node = pdev->dev.of_node;
-	static const char *const irqnames[] = { "powerkey", "homekey" };
 	static const char *const irqnames_r[] = { "powerkey_r", "homekey_r" };
 	struct mtk_pmic_keys *keys;
 	const struct mtk_pmic_regs *mtk_pmic_regs;
@@ -341,8 +404,17 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	keys->dev = &pdev->dev;
-	keys->regmap = pmic_chip->regmap;
 	mtk_pmic_regs = of_id->data;
+	if (mtk_pmic_regs->regmap_name) {
+		keys->regmap = dev_get_regmap(pdev->dev.parent, mtk_pmic_regs->regmap_name);
+		keys->intsel_regmap = dev_get_regmap(pdev->dev.parent,
+						     mtk_pmic_regs->intsel_regmap_name);
+		if (!keys->regmap || !keys->intsel_regmap)
+			return -ENODEV;
+	} else {
+		keys->regmap = pmic_chip->regmap;
+		keys->intsel_regmap = keys->regmap;
+	}
 
 	keys->input_dev = input_dev = devm_input_allocate_device(keys->dev);
 	if (!input_dev) {
@@ -356,18 +428,18 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 	input_dev->id.product = 0x0001;
 	input_dev->id.version = 0x0001;
 
-	keycount = of_get_available_child_count(node);
-	if (keycount > MTK_PMIC_MAX_KEY_COUNT ||
-	    keycount > ARRAY_SIZE(irqnames)) {
-		dev_err(keys->dev, "too many keys defined (%d)\n", keycount);
-		return -EINVAL;
-	}
-
 	for_each_child_of_node_scoped(node, child) {
+		index = mtk_pmic_key_index(child, position++);
+		if (!of_device_is_available(child))
+			continue;
+		if (index < 0 || keys->keys[index].regs)
+			return dev_err_probe(keys->dev, -EINVAL,
+					     "invalid or duplicate key %pOF\n", child);
+
 		keys->keys[index].regs = &mtk_pmic_regs->keys_regs[index];
 
 		keys->keys[index].irq =
-			platform_get_irq_byname(pdev, irqnames[index]);
+			platform_get_irq_byname(pdev, mtk_pmic_irqnames[index]);
 		if (keys->keys[index].irq < 0)
 			return keys->keys[index].irq;
 
@@ -388,14 +460,14 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 			return error;
 		}
 
-		if (of_property_read_bool(child, "wakeup-source"))
+		if (of_property_read_bool(child, "wakeup-source")) {
 			keys->keys[index].wakeup = true;
+			wakeup = true;
+		}
 
 		error = mtk_pmic_key_setup(keys, &keys->keys[index]);
 		if (error)
 			return error;
-
-		index++;
 	}
 
 	error = input_register_device(input_dev);
@@ -405,11 +477,12 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return error;
 	}
 
-	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
+	if (mtk_pmic_regs->rst_lprst_mask)
+		mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
 
 	platform_set_drvdata(pdev, keys);
 
-	return 0;
+	return wakeup ? devm_device_init_wakeup(keys->dev) : 0;
 }
 
 static struct platform_driver pmic_keys_pdrv = {

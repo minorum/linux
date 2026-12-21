@@ -18,6 +18,14 @@ config MTK_SOC_THERMAL
 	  This driver configures thermal controllers to collect
 	  temperature via AUXADC interface.
 
+config MTK_MT8377_THERMAL
+	tristate "MediaTek MT8377 temperature sensors"
+	depends on IIO && NVMEM && REGMAP
+	help
+	  Measure the processor and analog block temperatures through
+	  the auxiliary ADC and factory calibration on MT8377.
+	  The module is called mt8377-thermal.
+
 config MTK_LVTS_THERMAL
         tristate "LVTS Thermal Driver for MediaTek SoCs"
         depends on HAS_IOMEM

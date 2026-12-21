@@ -14,6 +14,15 @@ allOf:
   - if:
       properties:
         compatible:
+          not:
+            contains:
+              const: mediatek,mt8377-pwm
+    then:
+      properties:
+        resets: false
+  - if:
+      properties:
+        compatible:
           contains:
             enum:
               - mediatek,mt8377-pwm
@@ -63,6 +72,10 @@ properties:
 
   interrupts:
     maxItems: 1
+
+  resets:
+    maxItems: 1
+    description: Reset shared by all outputs of the controller
 
   clocks:
     minItems: 2

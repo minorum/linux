@@ -14,6 +14,7 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 
@@ -483,17 +484,34 @@ int pvrsgx_clocks_enable(struct pvrsgx_device *sdev)
 {
 	int err;
 
-	if (!sdev->num_clks || sdev->clks_enabled)
+	if (!sdev->num_clks)
+		return 0;
+
+	guard(mutex)(&sdev->clk_lock);
+	if (sdev->clks_enabled)
 		return 0;
 
 	err = clk_bulk_prepare_enable(sdev->num_clks, sdev->clks);
-	if (!err)
-		sdev->clks_enabled = true;
-	return err;
+	if (err)
+		return err;
+
+	/* Never use a block reset as evidence that BIF DMA has retired. */
+	err = reset_control_status(sdev->rst);
+	if (err) {
+		clk_bulk_disable_unprepare(sdev->num_clks, sdev->clks);
+		return err < 0 ? err : -EBUSY;
+	}
+	sdev->clks_enabled = true;
+	sgx_load_reset(&sdev->sgx531_load);
+	return 0;
 }
 
 void pvrsgx_clocks_disable(struct pvrsgx_device *sdev)
 {
+	if (!sdev->num_clks)
+		return;
+
+	guard(mutex)(&sdev->clk_lock);
 	if (!sdev->clks_enabled)
 		return;
 

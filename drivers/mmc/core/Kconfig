@@ -25,6 +25,7 @@ config PWRSEQ_SD8787
 
 config PWRSEQ_MT6628
 	tristate "MediaTek MT6628 WMT bootstrap and power sequence"
+	select AUXILIARY_BUS
 	depends on OF && SERIAL_DEV_BUS && COMMON_CLK && GPIOLIB && PINCTRL
 	select CRC16
 	select FW_LOADER
@@ -60,8 +61,8 @@ config MMC_BLOCK
 	  should say Y or M here.
 
 config MMC_BLOCK_MINORS
-	int "Number of minors per block device"
-	depends on MMC_BLOCK
+	int "Number of minors per block device" if MMC_BLOCK
+	depends on MMC_BLOCK || MMC_PM_KUNIT_TEST
 	range 4 256
 	default 8
 	help
@@ -88,6 +89,42 @@ config MMC_TEST
 
 	  This driver is only of interest to those developing or
 	  testing a host driver. Most people should say N here.
+
+config MMC_PM_KUNIT_TEST
+	bool "KUnit checks for eMMC power management without mmcblk"
+	depends on MMC=y && PM && KUNIT=y && KUNIT_DEBUGFS && !KUNIT_AUTORUN_ENABLED
+	depends on BLOCK && MMC_BLOCK=n && MMC_TEST=n && !MODULES
+	select CRC32
+	help
+	  Bind non-removable MMC cards in a test kernel without exposing
+	  block devices. Exercise lazy card resume by reading EXT_CSD and
+	  status on request. A separate read-only test compares the single-
+	  and multiple-block read paths using sectors 1 through 33. A private
+	  request queue exercises the same reads through blk-mq and the MMC
+	  suspend and resume callbacks. The card disk stays unpublished.
+	  A test-only firmware property can also pin the expected primary
+	  GPT checksums and extent of partition two. While its debugfs file
+	  is held open, expose just that verified extent through a separate
+	  read-only disk for filesystem suspend tests. A second debugfs
+	  file can expose the same extent with a 16 MiB RAM overlay.
+	  All writes to that disk complete locally and disappear at close.
+	  The card queue rejects non-reads before partition selection.
+	  A separate manual case checks the MT8377 host's PIO fallback by
+	  reporting a CRC error after one successfully stopped sector read.
+	  The host then stays in PIO mode for this boot.
+
+	  If unsure, say N.
+
+config MMC_MT8377_SD_KUNIT_TEST
+	bool "Isolated removable SD reads on the Modecom FreeTAB 8001"
+	depends on MMC_PM_KUNIT_TEST && MMC_MT8377=y && OF && REGULATOR
+	select OF_DYNAMIC
+	help
+	  In an isolated test kernel with eMMC disabled, enable the SD
+	  slot for a bounded read comparison. No card block device is
+	  registered. Remove the host again before returning.
+
+	  If unsure, say N.
 
 config MMC_CRYPTO
 	bool "MMC Crypto Engine Support"

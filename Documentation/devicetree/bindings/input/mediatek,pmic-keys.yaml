@@ -11,6 +11,14 @@ maintainers:
 
 allOf:
   - $ref: input.yaml#
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6329-keys
+    then:
+      properties:
+        mediatek,long-press-mode: false
+        power-off-time-sec: false
 
 description: |
   There are two key functions provided by MT6397, MT6323 and other MediaTek
@@ -27,6 +35,7 @@ properties:
       - enum:
           - mediatek,mt6323-keys
           - mediatek,mt6328-keys
+          - mediatek,mt6329-keys
           - mediatek,mt6331-keys
           - mediatek,mt6357-keys
           - mediatek,mt6358-keys
