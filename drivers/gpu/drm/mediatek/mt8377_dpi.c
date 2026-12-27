@@ -14,6 +14,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <soc/mediatek/smi.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -285,8 +286,9 @@ static int mt8377_dpi_prepare_fb(struct drm_plane *primary,
 	size = size_mul(state->pitch, plane->crtc_h);
 	if (!size || state->pitch > U16_MAX || size > SIZE_MAX - (PAGE_SIZE - 1))
 		return -EINVAL;
+	/* One source row for each half of the conversion. */
 	if (!drm_format_conv_state_reserve(&state->shadow.fmtcnv_state,
-					   plane->crtc_w * 4, GFP_KERNEL))
+					   2 * plane->crtc_w * 4, GFP_KERNEL))
 		return -ENOMEM;
 
 	/*
@@ -356,14 +358,42 @@ static int mt8377_dpi_begin_fb_access(struct drm_plane *primary,
 	return 0;
 }
 
+struct mt8377_pack {
+	struct work_struct work;
+	const struct iosys_map *src;
+	const struct drm_framebuffer *fb;
+	struct drm_format_conv_state conv;
+	struct drm_rect clip;
+	void *dst;
+	u32 pitch;
+};
+
+static void mt8377_dpi_pack(struct work_struct *work)
+{
+	struct mt8377_pack *pack = container_of(work, struct mt8377_pack, work);
+	struct iosys_map dst = IOSYS_MAP_INIT_VADDR(pack->dst);
+
+	/* For XBGR/ABGR input swap R and B as well as dropping X/A. */
+	if (pack->fb->format->format == DRM_FORMAT_XBGR8888 ||
+	    pack->fb->format->format == DRM_FORMAT_ABGR8888)
+		drm_fb_xrgb8888_to_bgr888(&dst, &pack->pitch, pack->src,
+					  pack->fb, &pack->clip, &pack->conv);
+	else
+		drm_fb_xrgb8888_to_rgb888(&dst, &pack->pitch, pack->src,
+					  pack->fb, &pack->clip, &pack->conv);
+}
+
 static int mt8377_dpi_scanout(struct drm_plane_state *plane,
 			      dma_addr_t *addr, u32 *pitch)
 {
 	struct mt8377_plane_state *state = to_mt8377_plane_state(plane);
 	struct drm_shadow_plane_state *shadow = &state->shadow;
 	struct drm_framebuffer *fb = plane->fb;
-	struct iosys_map dst;
+	struct mt8377_pack top, bottom;
 	struct drm_rect clip;
+	unsigned int half, row;
+	void *rows;
+	ktime_t start;
 	int ret;
 
 	if (!state->front) {
@@ -372,21 +402,38 @@ static int mt8377_dpi_scanout(struct drm_plane_state *plane,
 		return 0;
 	}
 
+	start = ktime_get();
 	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
 	if (ret)
 		return ret;
-	iosys_map_set_vaddr(&dst, state->front->vaddr);
 	drm_rect_fp_to_int(&clip, &plane->src);
-	/* For XBGR/ABGR input swap R and B as well as dropping X/A. */
-	if (fb->format->format == DRM_FORMAT_XBGR8888 ||
-	    fb->format->format == DRM_FORMAT_ABGR8888)
-		drm_fb_xrgb8888_to_bgr888(&dst, &state->pitch, shadow->data,
-					  fb, &clip, &shadow->fmtcnv_state);
-	else
-		drm_fb_xrgb8888_to_rgb888(&dst, &state->pitch, shadow->data,
-					  fb, &clip, &shadow->fmtcnv_state);
+	/* Uncached reads dominate, so let a second CPU take half of the rows. */
+	half = drm_rect_height(&clip) / 2;
+	row = drm_rect_width(&clip) * 4;
+	rows = shadow->fmtcnv_state.tmp.mem;
+	top = (struct mt8377_pack) {
+		.src = shadow->data,
+		.fb = fb,
+		.conv = DRM_FORMAT_CONV_STATE_INIT_PREALLOCATED(rows, row),
+		.clip = clip,
+		.dst = state->front->vaddr,
+		.pitch = state->pitch,
+	};
+	bottom = top;
+	bottom.conv.tmp.mem = rows + row;
+	bottom.dst += half * state->pitch;
+	top.clip.y2 = clip.y1 + half;
+	bottom.clip.y1 = clip.y1 + half;
+	INIT_WORK_ONSTACK(&bottom.work, mt8377_dpi_pack);
+	queue_work(system_dfl_wq, &bottom.work);
+	mt8377_dpi_pack(&top.work);
+	flush_work(&bottom.work);
+	destroy_work_on_stack(&bottom.work);
 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 	dma_wmb();
+	dev_dbg(plane->plane->dev->dev, "packed %ux%u in %lld us\n",
+		drm_rect_width(&clip), drm_rect_height(&clip),
+		ktime_us_delta(ktime_get(), start));
 	*addr = state->front->dma_addr;
 	*pitch = state->pitch;
 	return 0;
@@ -1080,7 +1127,15 @@ static void mt8377_dpi_update(struct drm_plane *primary, struct drm_atomic_commi
 	mt8377_dpi_set_buffer(dpi, plane);
 	writel(addr, dpi->regs + DPI_FB_ADDR);
 	writel(pitch, dpi->regs + DPI_FB_PITCH);
-	mt8377_dpi_arm_event(crtc);
+	/*
+	 * An async flip of a packed source is complete once the copy is.
+	 * DPI never fetches the client's buffer, and the commit tail still
+	 * holds both packed buffers past the next vblank.
+	 */
+	if (crtc->state->async_flip && to_mt8377_plane_state(plane)->front)
+		mt8377_dpi_complete_event(crtc);
+	else
+		mt8377_dpi_arm_event(crtc);
 }
 
 static int mt8377_dpi_enable_vblank(struct drm_crtc *crtc)
@@ -1266,6 +1321,7 @@ static int mt8377_dpi_probe(struct platform_device *pdev)
 	dpi->drm.mode_config.funcs = &mt8377_dpi_mode_config_funcs;
 	dpi->drm.mode_config.max_width = U16_MAX / 3;
 	dpi->drm.mode_config.max_height = U16_MAX;
+	dpi->drm.mode_config.async_page_flip = true;
 	ret = drm_universal_plane_init(&dpi->drm, &dpi->plane, 0,
 				       &mt8377_dpi_plane_funcs, formats, ARRAY_SIZE(formats),
 				       NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
