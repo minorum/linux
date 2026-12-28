@@ -1720,6 +1720,8 @@ static int mt8377_apb_sample(struct kunit *test, struct device *dev, struct perf
 		{ "nli", 0xc100d000, CLK_MT8377_NLI_ARB },
 		{ "ccif", 0xc1007000, CLK_MT8377_CCIF },
 		{ "acc", 0xc1016004, CLK_MT8377_ACCDET },
+		/* Read only KP_DEBOUNCE while the input driver owns the gate. */
+		{ "kp", 0xc100e018, CLK_MT8377_KP },
 	};
 	struct clk *clk;
 	void __iomem *reg;
@@ -1728,6 +1730,7 @@ static int mt8377_apb_sample(struct kunit *test, struct device *dev, struct perf
 	for (i = 0; i < ARRAY_SIZE(ports); i++) {
 		int gate = ports[i].gate;
 		bool idle = gate == CLK_MT8377_NLI_ARB || gate == CLK_MT8377_ACCDET;
+		unsigned int kp_before = 0, kp_held = 0;
 
 		reg = NULL;
 		if (ports[i].reg) {
@@ -1742,11 +1745,18 @@ static int mt8377_apb_sample(struct kunit *test, struct device *dev, struct perf
 				return PTR_ERR(clk);
 			if (gate == CLK_MT8377_CCIF && clk_get_rate(clk) != 41708333)
 				return -EIO;
+			if (gate == CLK_MT8377_KP) {
+				kp_before = __clk_get_enable_count(clk);
+				if (kp_before != 1 || !__clk_is_enabled(clk))
+					return -EBUSY;
+			}
 			if (idle && __clk_is_enabled(clk))
 				return -EBUSY;
 			ret = clk_prepare_enable(clk);
 			if (ret)
 				return ret;
+			if (gate == CLK_MT8377_KP)
+				kp_held = __clk_get_enable_count(clk);
 		}
 		if (clk && !__clk_is_enabled(clk))
 			ret = -EIO;
@@ -1758,6 +1768,15 @@ static int mt8377_apb_sample(struct kunit *test, struct device *dev, struct perf
 		    (gate == CLK_MT8377_ACCDET ? readw(reg) : readl(reg) != NLI_IDLE))
 			return -EBUSY;
 		clk_disable_unprepare(clk);
+		if (gate == CLK_MT8377_KP) {
+			unsigned int users = __clk_get_enable_count(clk);
+			bool enabled = __clk_is_enabled(clk);
+
+			kunit_info(test, "kp_users=%u,%u,%u enabled=%d\n",
+				   kp_before, kp_held, users, enabled);
+			if (!enabled || users != kp_before || kp_held != kp_before + 1)
+				return -EIO;
+		}
 		if (ret || (idle && __clk_is_enabled(clk)))
 			return ret ?: -EIO;
 	}
