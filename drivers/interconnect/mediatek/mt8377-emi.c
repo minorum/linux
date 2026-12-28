@@ -47,6 +47,7 @@ struct mt8377_emi {
 	struct clk *axi;
 	void __iomem *base;
 	unsigned long max_khz;
+	bool axi_held;
 	u32 cona;
 	struct mutex arb_lock; /* Serialize ICC changes with system sleep. */
 	u32 initial_arb[EMI_NR_MASTERS];
@@ -88,6 +89,8 @@ static int mt8377_emi_filter(struct mt8377_emi *emi, unsigned int id, u32 bw)
 	u32 grants;
 	int ret;
 
+	if (emi->axi)
+		capacity = min(capacity, (u64)(clk_get_rate(emi->axi) / 500) * EMI_BYTES_PER_CYCLE);
 	if (bw > capacity)
 		return -ERANGE;
 
@@ -130,6 +133,23 @@ static int mt8377_set_bw(struct icc_node *src, struct icc_node *dst)
 	if (khz > emi->max_khz)
 		return -ERANGE;
 
+	/*
+	 * Hold the shared clock before the first link is programmed, until
+	 * the last link has been cleared. The ICC core serializes paths and
+	 * reapplies the previous aggregate on failure. CK runs at 2 * AXI.
+	 * Never promise bandwidth that needs an in-flight DDR change.
+	 */
+	if (emi->axi && khz) {
+		if (!emi->axi_held) {
+			ret = clk_rate_exclusive_get(emi->axi);
+			if (ret)
+				return ret;
+			emi->axi_held = true;
+		}
+		if (khz > clk_get_rate(emi->axi) / 500)
+			return -ERANGE;
+	}
+
 	if (emi->smi && (dst == smi || src == smi)) {
 		unsigned long rate = clk_get_rate(emi->axi);
 		u64 total = (u64)max(smi->avg_bw, smi->peak_bw) * 1000;
@@ -155,6 +175,10 @@ static int mt8377_set_bw(struct icc_node *src, struct icc_node *dst)
 		return 0;
 
 	ret = dev_pm_qos_update_request(&emi->min_freq, khz);
+	if (ret >= 0 && !khz && emi->axi_held) {
+		clk_rate_exclusive_put(emi->axi);
+		emi->axi_held = false;
+	}
 	return ret < 0 ? ret : 0;
 }
 
@@ -235,6 +259,14 @@ static const struct dev_pm_ops mt8377_emi_pm = {
 #endif
 };
 
+static void mt8377_emi_release_axi(void *data)
+{
+	struct mt8377_emi *emi = data;
+
+	if (emi->axi_held)
+		clk_rate_exclusive_put(emi->axi);
+}
+
 static int mt8377_emi_link_smi(struct device *dev, struct mt8377_emi *emi)
 {
 	struct device_node *np;
@@ -247,8 +279,7 @@ static int mt8377_emi_link_smi(struct device *dev, struct mt8377_emi *emi)
 	emi->axi = devm_clk_get_enabled(dev, "axi");
 	if (IS_ERR(emi->axi))
 		return PTR_ERR(emi->axi);
-	/* Keep the trained 1:2 controller clock ratio and bandwidth limits valid. */
-	ret = devm_clk_rate_exclusive_get(dev, emi->axi);
+	ret = devm_add_action_or_reset(dev, mt8377_emi_release_axi, emi);
 	if (ret)
 		return ret;
 	if (!clk_get_rate(emi->axi))
@@ -279,6 +310,8 @@ static int mt8377_emi_probe(struct platform_device *pdev)
 	struct icc_onecell_data *data;
 	struct mt8377_emi *emi;
 	struct devfreq *dram;
+	void __iomem *dram_base;
+	struct clk *dram_clk = NULL;
 	int i, ret;
 
 	dram = devfreq_get_devfreq_by_phandle(dev, "mediatek,dramc", 0);
@@ -355,9 +388,8 @@ static int mt8377_emi_probe(struct platform_device *pdev)
 		goto remove_nodes;
 
 	/* Monitoring is optional, a busy counter bank must not block scanout. */
-	emi->pmu = mt8377_emi_pmu_register(dev, emi->base,
-					    mt8377_dramc_pmu_base(dram->dev.parent),
-					    dram->scaling_max_freq);
+	dram_base = mt8377_dramc_pmu_base(dram->dev.parent, &dram_clk);
+	emi->pmu = mt8377_emi_pmu_register(dev, emi->base, dram_base, dram_clk);
 	if (IS_ERR(emi->pmu)) {
 		dev_warn(dev, "EMI monitor unavailable: %pe\n", emi->pmu);
 		emi->pmu = NULL;

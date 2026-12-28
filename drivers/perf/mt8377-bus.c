@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT8377 EMI, DRAMC and SMI bus monitors. */
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/devfreq-event.h>
 #include <linux/math64.h>
@@ -161,7 +162,7 @@ struct mt8377_pmu {
 	struct mt8377_emi_monitor *emi;
 	u64 total[EMI_EVENTS];
 	struct devfreq_event_desc desc;
-	u64 capacity;
+	struct clk *dram_clk;
 	u64 sample_ns;
 	u64 sample_bytes;
 };
@@ -933,8 +934,14 @@ static int mt8377_bw_get(struct devfreq_event_dev *edev, struct devfreq_event_da
 		elapsed = ktime_get_ns() - mon->sample_ns;
 	}
 
-	/* Use elapsed time. The EMI bus clock may be dynamically gated. */
-	capacity = mul_u64_u64_div_u64(elapsed, mon->capacity, NSEC_PER_SEC);
+	/*
+	 * A running monitor excludes DFS. Sample the actual CK rate outside
+	 * the spinlock. The bus can be gated, so use elapsed wall time.
+	 */
+	capacity = (u64)clk_get_rate(mon->dram_clk) * EMI_BYTES_PER_CYCLE;
+	if (!capacity)
+		return -EIO;
+	capacity = mul_u64_u64_div_u64(elapsed, capacity, NSEC_PER_SEC);
 	bytes = min(bytes, capacity);
 	while (capacity > ULONG_MAX) {
 		capacity >>= 1;
@@ -1311,19 +1318,19 @@ static struct mt8377_pmu *mt8377_pmu_register(struct device *dev, void __iomem *
 }
 
 struct mt8377_pmu *mt8377_emi_pmu_register(struct device *dev, void __iomem *base,
-					   void __iomem *dram, unsigned long rate)
+					   void __iomem *dram, struct clk *clk)
 {
 	struct devfreq_event_dev *edev;
 	struct mt8377_pmu *mon;
 
-	if (!dram)
+	if (!dram || !clk)
 		return ERR_PTR(-ENODEV);
 
 	mon = mt8377_pmu_register(dev, base, dram, "mt8377_emi", 0, 0, MT8377_PMU_EMI);
 	if (IS_ERR(mon) || !IS_ENABLED(CONFIG_PM_DEVFREQ_EVENT))
 		return mon;
 
-	mon->capacity = (u64)rate * EMI_BYTES_PER_CYCLE;
+	mon->dram_clk = clk;
 	mon->desc.name = dev_name(dev);
 	mon->desc.driver_data = mon;
 	mon->desc.ops = &mt8377_bw_ops;

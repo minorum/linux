@@ -87,6 +87,42 @@ static void mt8377_dram_training(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, mt8377_dram_timings_match(dram, &changed));
 		writel(dram->timing[i], dram->base + offset);
 	}
+
+#ifdef CONFIG_MTK_MT8377_DDR_DFS
+	/* Only the fixed CKE profile and trained gates in the common window. */
+	writel(0x22f74563, dram->base + DRAMC_ACTIM);
+	writel(0xf00401e1, dram->base + DRAMC_CONF1);
+	writel(0x0040683f, dram->base + DRAMC_CONF2);
+	writel(0xa08632dd, dram->base + DRAMC_DDR2CTL);
+	writel(0x80300900, dram->base + DRAMC_MCKDLY);
+	writel(0xa2, dram->base + DRAMC_PADCTL1);
+	writel(0x83010010, dram->base + DRAMC_DQSCTL0);
+	writel(0x11010010, dram->base + DRAMC_DQSCTL1);
+	writel(MT8377_TRAINED_PD, dram->base + DRAMC_PD_CTRL);
+	writel(0x9f968ca0, dram->base + DRAMC_TEST2_3);
+	for (i = 0; i < 128; i++) {
+		writel(BIT(31) | i * 0x01010101, dram->base + DRAMC_DQSIEN);
+		KUNIT_EXPECT_EQ(test, mt8377_dram_switchable(dram->base, MT8377_DDR_NOMINAL),
+				i >= 16 && i <= 112 && !(i & 7));
+	}
+	writel(0xb8383038, dram->base + DRAMC_DQSIEN);
+	KUNIT_EXPECT_FALSE(test, mt8377_dram_switchable(dram->base, MT8377_DDR_NOMINAL));
+	writel(0xb8383838, dram->base + DRAMC_DQSIEN);
+	KUNIT_EXPECT_FALSE(test, mt8377_dram_switchable(dram->base, 303333333));
+	writel(MT8377_DFS_PD, dram->base + DRAMC_PD_CTRL);
+	KUNIT_EXPECT_FALSE(test, mt8377_dram_switchable(dram->base, MT8377_DDR_NOMINAL));
+	for (i = 0; i < ARRAY_SIZE(mt8377_ddr_rates); i++) {
+		const struct mt8377_ddr_rate *point = &mt8377_ddr_rates[i];
+		unsigned long rate = point->mainpll / 3;
+
+		writel(0x9f808ca0 | FIELD_PREP(DRAMC_TRFC, point->trfc),
+		       dram->base + DRAMC_TEST2_3);
+		KUNIT_EXPECT_TRUE(test, mt8377_dram_switchable(dram->base, rate));
+		KUNIT_EXPECT_FALSE(test, mt8377_dram_switchable(dram->base, rate + 1));
+	}
+	writel(0xf00481e1, dram->base + DRAMC_CONF1);
+	KUNIT_EXPECT_FALSE(test, mt8377_dram_switchable(dram->base, MT8377_DDR_NOMINAL));
+#endif
 }
 
 KUNIT_DEFINE_ACTION_WRAPPER(mt8377_dram_remove_opps, dev_pm_opp_remove_all_dynamic, struct device *);
@@ -134,6 +170,19 @@ static void mt8377_dram_opp(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mt8377_dram_target(dev, &freq, 0), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, freq, 2 * rate);
 	KUNIT_EXPECT_EQ(test, clk_get_rate(dram->clk), rate);
+
+	KUNIT_EXPECT_EQ(test, mt8377_dram_select_opp(dev, rate + 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dev_pm_opp_get_opp_count(dev), 2);
+	KUNIT_ASSERT_EQ(test, dev_pm_opp_add(dev, rate / 2, 0), 0);
+	KUNIT_ASSERT_EQ(test, mt8377_dram_select_opp(dev, rate), 0);
+	KUNIT_EXPECT_EQ(test, dev_pm_opp_get_opp_count(dev), 1);
+	KUNIT_EXPECT_EQ(test, dram->profile.initial_freq, rate);
+	freq = 2 * rate;
+	KUNIT_EXPECT_EQ(test, mt8377_dram_target(dev, &freq, 0), 0);
+	KUNIT_EXPECT_EQ(test, freq, rate);
+	freq = rate / 2;
+	KUNIT_EXPECT_EQ(test, mt8377_dram_target(dev, &freq, 0), 0);
+	KUNIT_EXPECT_EQ(test, freq, rate);
 }
 
 static struct kunit_case mt8377_dram_cases[] = {
@@ -262,7 +311,7 @@ static void mt8377_dram_measure(struct kunit *test, bool jitter)
 	dram = dev_get_drvdata(dev);
 	KUNIT_ASSERT_NOT_NULL(test, dram);
 	KUNIT_ASSERT_EQ(test, mt8377_dram_validate(dev), 0);
-	KUNIT_ASSERT_EQ(test, clk_get_rate(dram->clk), 333666666UL);
+	KUNIT_ASSERT_EQ(test, clk_get_rate(dram->clk), dram->rate);
 	KUNIT_ASSERT_EQ(test, readl(dram->base + DRAMC_CKPH0), 0U);
 	KUNIT_ASSERT_EQ(test, readl(dram->base + DRAMC_DMMONITOR), 0x00c80000U);
 	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(dev), 0);

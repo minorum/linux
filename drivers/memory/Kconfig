@@ -174,11 +174,25 @@ config MTK_MT8377_DRAMC
 	depends on (ARCH_MEDIATEK || COMPILE_TEST) && OF && PM_DEVFREQ
 	select DEVFREQ_GOV_PERFORMANCE
 	help
-	  Manage the trained DDR3 operating point and monitor memory timing,
+	  Select the trained DDR3 operating point and monitor memory timing,
 	  refresh and power management state across system sleep. Control
 	  automatic idle power-down through PM QoS latency tolerance. Governors
-	  can use the EMI monitor to measure DRAM load. Keep PHY training and
-	  the memory PLL unchanged.
+	  can use the EMI monitor to measure DRAM load. Only expose the active
+	  rate while the PHY and shared memory clock are protected.
+
+config MTK_MT8377_DDR_DFS
+	bool "MT8377 DDR3 frequency switching from internal SRAM"
+	depends on MTK_MT8377_DRAMC && COMMON_CLK_MT8377=y && INTERCONNECT_MTK_MT8377=y
+	depends on ARM && CPU_V7 && MMU && CACHE_L2X0 && !ARM_LPAE
+	depends on !VMAP_STACK && !CPU_BIG_ENDIAN && !THUMB2_KERNEL
+	depends on !USB_MUSB_HDRC || MUSB_PIO_ONLY
+	select SRAM
+	select DEVFREQ_GOV_USERSPACE
+	help
+	  Allow the Modecom FreeTAB 8001 memory controller to change MAINPLL
+	  from internal SRAM. Requires a matching boot profile, a quiescent
+	  memory bus and CPU1 powered off. Other configurations retain the
+	  boot frequency. Leave this off for unqualified board revisions.
 
 config MTK_MT8377_DRAMC_KUNIT_TEST
 	bool "KUnit checks for MT8377 DRAM policies" if !KUNIT_ALL_TESTS

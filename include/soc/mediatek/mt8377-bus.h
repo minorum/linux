@@ -17,6 +17,7 @@
 #define EMI_BYTES_PER_CYCLE		(2 * sizeof(u32))
 #define EMI_NR_MASTERS			7
 
+struct clk;
 struct device;
 struct mt8377_pmu;
 
@@ -69,11 +70,11 @@ undo:
 	return ret;
 }
 
-void __iomem *mt8377_dramc_pmu_base(struct device *dev);
+void __iomem *mt8377_dramc_pmu_base(struct device *dev, struct clk **clk);
 
 #ifdef CONFIG_MTK_MT8377_BUS_PMU
 struct mt8377_pmu *mt8377_emi_pmu_register(struct device *dev, void __iomem *base,
-					   void __iomem *dram, unsigned long rate);
+					   void __iomem *dram, struct clk *clk);
 struct mt8377_pmu *mt8377_larb_pmu_register(struct device *dev, void __iomem *base, u32 id);
 struct mt8377_pmu *mt8377_m4u_pmu_register(struct device *dev, void __iomem *base, u32 id);
 struct mt8377_pmu *mt8377_common_pmu_register(struct device *dev, void __iomem *base);
@@ -83,7 +84,7 @@ int mt8377_pmu_resume(struct mt8377_pmu *mon);
 void mt8377_emi_pmu_sleep(struct mt8377_pmu *mon, bool entering);
 #else
 static inline struct mt8377_pmu *mt8377_emi_pmu_register(struct device *dev, void __iomem *base,
-					   void __iomem *dram, unsigned long rate)
+					   void __iomem *dram, struct clk *clk)
 {
 	return NULL;
 }
