@@ -536,6 +536,9 @@ static int __maybe_unused mtk8250_runtime_resume(struct device *dev)
 	ret = clk_prepare_enable(data->uart_clk);
 	if (ret)
 		clk_disable_unprepare(data->bus_clk);
+	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8377-uart"))
+		/* AXI may have changed while the transmitter was drained. */
+		data->uport->port.uartclk = clk_get_rate(data->uart_clk);
 
 	return ret;
 }
