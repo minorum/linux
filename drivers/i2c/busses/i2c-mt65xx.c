@@ -1370,10 +1370,26 @@ static const struct i2c_adapter_quirks mt6577_i2c_fifo_quirks = {
 	.max_comb_2nd_msg_len = MT6577_I2C_FIFO_DEPTH,
 };
 
+static int mtk_i2c_fifo_timing(struct mtk_i2c *i2c)
+{
+	unsigned long rate = clk_get_rate(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk);
+	unsigned int sample, step;
+	int ret;
+
+	rate /= i2c->clk_src_div;
+	if (!rate)
+		return -EINVAL;
+	ret = mtk_i2c_calculate_speed(i2c, rate, i2c->speed_hz, &step, &sample);
+	if (!ret)
+		i2c->timing_reg = (sample << 8) | step;
+	return ret;
+}
+
 static int mtk_i2c_transfer_fifo(struct i2c_adapter *adap, struct i2c_msg *msgs,
 				 int num)
 {
 	struct mtk_i2c *i2c = i2c_get_adapdata(adap);
+	struct clk *clk = i2c->clocks[I2C_MT65XX_CLK_MAIN].clk;
 	struct i2c_msg *rx = NULL;
 	bool combined = num == 2;
 	u16 status, control, length, start, mask;
@@ -1389,9 +1405,18 @@ static int mtk_i2c_transfer_fifo(struct i2c_adapter *adap, struct i2c_msg *msgs,
 	else if (msgs[0].flags & I2C_M_RD)
 		rx = &msgs[0];
 
-	ret = clk_bulk_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	/* This FIFO-only controller keeps its AXI clock prepared between
+	 * transfers. Pin the divisor from timing calculation through STOP.
+	 */
+	ret = clk_rate_exclusive_get(clk);
 	if (ret)
 		return ret;
+	ret = mtk_i2c_fifo_timing(i2c);
+	if (ret)
+		goto unlock;
+	ret = clk_bulk_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	if (ret)
+		goto unlock;
 	mask = mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
 	if ((mask & MT6577_I2C_FIFO_IRQS) ||
 	    (mtk_i2c_readw(i2c, OFFSET_INTR_STAT) & MT6577_I2C_FIFO_IRQS) ||
@@ -1481,6 +1506,8 @@ static int mtk_i2c_transfer_fifo(struct i2c_adapter *adap, struct i2c_msg *msgs,
 
 disable:
 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+unlock:
+	clk_rate_exclusive_put(clk);
 	return ret ?: num;
 }
 
@@ -1536,7 +1563,6 @@ static int mtk_i2c_fifo_probe(struct platform_device *pdev, struct mtk_i2c *i2c)
 {
 	struct device *dev = &pdev->dev;
 	struct reset_control *rst;
-	unsigned int sample, step, rate;
 	int ret;
 
 	i2c->dev = dev;
@@ -1548,13 +1574,9 @@ static int mtk_i2c_fifo_probe(struct platform_device *pdev, struct mtk_i2c *i2c)
 	i2c->clocks[I2C_MT65XX_CLK_MAIN].clk = devm_clk_get(dev, "main");
 	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk))
 		return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk);
-	rate = clk_get_rate(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk) / 16;
-	if (!rate)
-		return -EINVAL;
-	ret = mtk_i2c_calculate_speed(i2c, rate, i2c->speed_hz, &step, &sample);
+	ret = mtk_i2c_fifo_timing(i2c);
 	if (ret)
 		return ret;
-	i2c->timing_reg = (sample << 8) | step;
 	i2c->fifo_irq = platform_get_irq_optional(pdev, 0);
 	if (i2c->fifo_irq == -ENXIO)
 		i2c->fifo_irq = 0;
