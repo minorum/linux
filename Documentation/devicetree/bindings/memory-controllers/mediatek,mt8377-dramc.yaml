@@ -26,12 +26,20 @@ properties:
     items:
       - description: Trained memory clock supplied by the mixed-signal controller
       - description: Memory PLL configured before PHY training
+      - description: Shared main PLL feeding AXI and the memory PLL
 
   clock-names:
     minItems: 1
     items:
       - const: dram
       - const: mempll
+      - const: mainpll
+
+  sram:
+    maxItems: 1
+    description: |
+      Internal SRAM pool for transition code, exception vectors and stack
+      while the external memory clock is stopped. At least 8 KiB are needed.
 
   devfreq-events:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -46,6 +54,16 @@ required:
   - clock-names
   - operating-points-v2
 
+if:
+  required:
+    - sram
+then:
+  properties:
+    clocks:
+      minItems: 3
+    clock-names:
+      minItems: 3
+
 additionalProperties: false
 
 examples:
@@ -55,7 +73,10 @@ examples:
     memory-controller@c0004000 {
         compatible = "mediatek,mt8377-dramc";
         reg = <0xc0004000 0x1000>;
-        clocks = <&apmixedsys CLK_MT8377_DDR>, <&apmixedsys CLK_MT8377_MEMPLL>;
-        clock-names = "dram", "mempll";
+        clocks = <&apmixedsys CLK_MT8377_DDR>,
+                 <&apmixedsys CLK_MT8377_MEMPLL>,
+                 <&apmixedsys CLK_MT8377_MAINPLL>;
+        clock-names = "dram", "mempll", "mainpll";
+        sram = <&dram_sram>;
         operating-points-v2 = <&dram_opp_table>;
     };
