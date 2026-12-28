@@ -14,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/suspend.h>
+#include <soc/mediatek/mt8377-ddr.h>
 #include <soc/mediatek/mt8377-infracfg.h>
 
 #include "clk-gate.h"
@@ -37,7 +38,7 @@ struct mt8377_root_clk {
 /*
  * The shared PLLs have 16-bit registers on a four-byte stride. The CPU
  * and memory controller run from these clocks before CCF is available.
- * Report their state without switching a running system to a new rate.
+ * Only the DRAMC owner can perform a coordinated MAINPLL transition.
  */
 #define MT8377_ARMPLL_CON0	0x100
 #define MT8377_IPLL_CON0	0x140
@@ -165,6 +166,51 @@ static int mt8377_pll_prepare(struct clk_hw *hw)
 	return mt8377_pll_is_prepared(hw) ? 0 : -EIO;
 }
 
+/*
+ * The matched DDR3 path uses MAINPLL / 6 for AXI and AXI / 10 * 20
+ * for CK. Only adopt pairs measured through a rank reset and on both
+ * sides of a live transition. MIPI has a separate reference gate check.
+ * Divide at CK, since doubling the truncated AXI rate can lose 1 Hz.
+ */
+static unsigned long mt8377_ddr3_rate(void __iomem *base)
+{
+	unsigned int i;
+	u16 main;
+
+	if (readw(base + MT8377_MAINPLL_CON1) != 0x16 ||
+	    readw(base + MT8377_MEMPLL_CON0) != 0x1310 ||
+	    readw(base + MT8377_MEMPLL_CON1) != 0x16)
+		return 0;
+
+	main = readw(base + MT8377_MAINPLL_CON0);
+	for (i = 0; i < ARRAY_SIZE(mt8377_ddr_rates); i++)
+		if (mt8377_ddr_rates[i].con0 == main)
+			return mt8377_ddr_rates[i].mainpll / 3;
+
+	return 0;
+}
+
+#ifdef CONFIG_MTK_MT8377_DDR_DFS
+/* There is one shared MAINPLL. Only the task inside clk_set_rate() may
+ * consume this request. Other tasks, including clk debugfs, see a
+ * read-only PLL even when the memory controller is changing the rate.
+ */
+static struct {
+	struct task_struct *owner;
+	const struct mt8377_ddr_rate *target;
+	int (*apply)(void *data);
+	void *data;
+	int status;
+} mt8377_change;
+
+static unsigned long mt8377_ddr_proposed(void)
+{
+	if (READ_ONCE(mt8377_change.owner) == current && mt8377_change.target)
+		return mt8377_change.target->mainpll / 3;
+	return 0;
+}
+#endif
+
 static unsigned long mt8377_pll_rate(struct clk_hw *hw, unsigned long parent)
 {
 	struct mt8377_pll *pll = to_mt8377_pll(hw);
@@ -181,13 +227,13 @@ static unsigned long mt8377_pll_rate(struct clk_hw *hw, unsigned long parent)
 		return (con0 & ~GENMASK(1, 0)) == 0x1310 && parent == 26000000 ?
 			1040000000 : 0;
 	case MT8377_MEMPLL_CON0:
-		/* Trained 2x mode uses the matched bus clock, /10 then x20. */
-		if (parent != 166833333 ||
-		    !mt8377_ddr3_plls(readw(pll->base + MT8377_MAINPLL_CON0),
-				      readw(pll->base + MT8377_MAINPLL_CON1), con0,
-				      readw(pll->base + MT8377_MEMPLL_CON1)))
-			return 0;
-		return parent * 2;
+		rate = mt8377_ddr3_rate(pll->base);
+#ifdef CONFIG_MTK_MT8377_DDR_DFS
+		/* PRE_RATE_CHANGE walks the tree with the proposed AXI rate. */
+		if (rate && parent != rate / 2 && parent == mt8377_ddr_proposed() / 2)
+			return mt8377_ddr_proposed();
+#endif
+		return parent == rate / 2 ? rate : 0;
 	case MT8377_IPLL_CON0:
 		/* Only the 104 to 208 MHz feedback range is documented. */
 		if (parent != 26000000 || (con0 & 0x80fe) != 0x40 ||
@@ -398,6 +444,64 @@ static const struct clk_ops mt8377_tv_ops = {
 	.set_rate = mt8377_tv_set_rate,
 };
 
+#ifdef CONFIG_MTK_MT8377_DDR_DFS
+static int mt8377_mainpll_determine(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	if (!mt8377_ddr_proposed())
+		req->rate = clk_hw_get_rate(hw);
+	else if (req->rate != mt8377_change.target->mainpll)
+		return -EINVAL;
+	return 0;
+}
+
+static int mt8377_mainpll_set(struct clk_hw *hw, unsigned long rate, unsigned long parent)
+{
+	if (!mt8377_ddr_proposed() || rate != mt8377_change.target->mainpll ||
+	    parent != 26000000)
+		return -EPERM;
+
+	/* CCF recalculates descendants but does not propagate .set_rate errors. */
+	mt8377_change.target = NULL;
+	mt8377_change.status = mt8377_change.apply(mt8377_change.data);
+	return mt8377_change.status;
+}
+
+int mt8377_mainpll_change(struct clk *clk, unsigned long rate,
+			  int (*apply)(void *data), void *data)
+{
+	const struct mt8377_ddr_rate *target = mt8377_ddr_find_rate(rate);
+	int ret;
+
+	if (strcmp(__clk_get_name(clk), "mt8377_mainpll") || !target || !apply)
+		return -EINVAL;
+	if (cmpxchg(&mt8377_change.owner, NULL, current))
+		return -EBUSY;
+	mt8377_change.data = data;
+	mt8377_change.apply = apply;
+	mt8377_change.status = -EBUSY;
+	mt8377_change.target = target;
+	ret = clk_set_rate(clk, target->mainpll);
+	ret = ret ?: mt8377_change.status;
+	mt8377_change.target = NULL;
+	mt8377_change.apply = NULL;
+	mt8377_change.data = NULL;
+	/* Clear all references to the caller's stack before admitting a new owner. */
+	smp_store_release(&mt8377_change.owner, NULL);
+	if (!ret && clk_get_rate(clk) != target->mainpll)
+		return -EIO;
+	return ret;
+}
+
+static const struct clk_ops mt8377_mainpll_ops = {
+	.prepare = mt8377_pll_prepare,
+	.is_prepared = mt8377_pll_is_prepared,
+	.is_enabled = mt8377_pll_is_prepared,
+	.recalc_rate = mt8377_pll_rate,
+	.determine_rate = mt8377_mainpll_determine,
+	.set_rate = mt8377_mainpll_set,
+};
+#endif
+
 static const struct clk_ops mt8377_pll_ops = {
 	.prepare = mt8377_pll_prepare,
 	.is_prepared = mt8377_pll_is_prepared,
@@ -587,10 +691,7 @@ static int mt8377_ddr_prepare(struct clk_hw *hw)
 	struct mt8377_pll_output *clk = container_of(hw, struct mt8377_pll_output, hw);
 
 	/* Adopt only the trained DDR3 clock. Never reprogram a live PLL. */
-	if (!mt8377_ddr3_plls(readw(clk->base + MT8377_MAINPLL_CON0),
-			      readw(clk->base + MT8377_MAINPLL_CON1),
-			      readw(clk->base + MT8377_MEMPLL_CON0),
-			      readw(clk->base + MT8377_MEMPLL_CON1)))
+	if (!mt8377_ddr3_rate(clk->base))
 		return -EOPNOTSUPP;
 
 	return 0;
@@ -598,11 +699,14 @@ static int mt8377_ddr_prepare(struct clk_hw *hw)
 
 static unsigned long mt8377_ddr_rate(struct clk_hw *hw, unsigned long parent)
 {
-	/* The PHY uses MEMPLL directly, the controller sees half that rate. */
-	if (parent != 333666666 || mt8377_ddr_prepare(hw))
-		return 0;
+	struct mt8377_pll_output *clk = container_of(hw, struct mt8377_pll_output, hw);
 
-	return parent;
+	/* The PHY uses MEMPLL directly, the controller sees half that rate. */
+#ifdef CONFIG_MTK_MT8377_DDR_DFS
+	if (parent && parent == mt8377_ddr_proposed())
+		return parent;
+#endif
+	return parent == mt8377_ddr3_rate(clk->base) ? parent : 0;
 }
 
 static const struct clk_ops mt8377_ddr_ops = {
@@ -910,6 +1014,11 @@ static int mt8377_apmixed_probe(struct platform_device *pdev)
 		struct mt8377_pll *pll;
 
 		switch (plls[i].reg) {
+#ifdef CONFIG_MTK_MT8377_DDR_DFS
+		case MT8377_MAINPLL_CON0:
+			init.ops = &mt8377_mainpll_ops;
+			break;
+#endif
 		case MT8377_MEMPLL_CON0:
 			init.parent_data = &bus;
 			break;
@@ -1347,10 +1456,15 @@ static const struct mtk_gate_regs mt8377_peri1_regs = {
 		       &mt8377_ ## _bank ## _regs, _bit, \
 		       &mtk_clk_gate_ops_readonly, CLK_IGNORE_UNUSED)
 
+/* The prepare lock serializes these votes against the entire SRAM switch.
+ * A prepared UART or APDMA channel may still be receiving data.
+ */
+#define MT8377_AXI_GATE (IS_ENABLED(CONFIG_MTK_MT8377_DDR_DFS) ? CLK_SET_RATE_GATE : 0)
+
 static const struct mtk_gate mt8377_peri_gates[] = {
-	GATE_PERI(NFI, "nfi", "mt8377_nfi_sel", 0, 0),
+	GATE_PERI(NFI, "nfi", "mt8377_nfi_sel", 0, MT8377_AXI_GATE),
 	/* Sensing interval and period scale with the quarter-rate bus clock. */
-	GATE_PERI(THERM, "therm", "mt8377_axi_quarter", 1, 0),
+	GATE_PERI(THERM, "therm", "mt8377_axi_quarter", 1, MT8377_AXI_GATE),
 	GATE_PERI(PWM1, "pwm1", "mt8377_pwm_ref", 2, 0),
 	GATE_PERI(PWM2, "pwm2", "mt8377_pwm_ref", 3, 0),
 	GATE_PERI(PWM3, "pwm3", "mt8377_pwm_ref", 4, 0),
@@ -1361,7 +1475,7 @@ static const struct mtk_gate mt8377_peri_gates[] = {
 	/* AP-side register port. The modem has its own clock domain. */
 	GATE_SHARED(CCIF, "ccif", peri, 11, "mt8377_axi_quarter"),
 	/* GDMA read limiter counts one AXI/4 cycle per delay step. */
-	GATE_PERI(APDMA, "apdma", "mt8377_axi_quarter", 12, 0),
+	GATE_PERI(APDMA, "apdma", "mt8377_axi_quarter", 12, MT8377_AXI_GATE),
 	/* Firmware owns keypad power. Require an open path for matrix scans. */
 	GATE_SHARED(KP, "kp", peri, 14, NULL),
 	GATE_PERI(MSDC0, "msdc0", "mt8377_msdc0_sel", 15, 0),
@@ -1371,17 +1485,17 @@ static const struct mtk_gate mt8377_peri_gates[] = {
 	GATE_PERI(MSDC3, "msdc3", "mt8377_msdc3_sel", 18, 0),
 	GATE_PERI(APHIF, "aphif", NULL, 19, 0),
 	/* The arbiter counts AXI/2 cycles independently of pad traffic. */
-	GATE_PERI(NLI_ARB, "nli_arb", "mt8377_axi_half", 21, 0),
+	GATE_PERI(NLI_ARB, "nli_arb", "mt8377_axi_half", 21, MT8377_AXI_GATE),
 	GATE_PERI(ACCDET, "accdet", NULL, 22, 0),
 	GATE_PERI(IRDA, "irda", "mt8377_wpll61", 23, 0),
-	GATE_PERI(UART0, "uart0", "mt8377_pwm_ref", 24, 0),
-	GATE_PERI(UART1, "uart1", "mt8377_pwm_ref", 25, 0),
-	GATE_PERI(UART2, "uart2", "mt8377_pwm_ref", 26, 0),
-	GATE_PERI(UART3, "uart3", "mt8377_pwm_ref", 27, 0),
+	GATE_PERI(UART0, "uart0", "mt8377_pwm_ref", 24, MT8377_AXI_GATE),
+	GATE_PERI(UART1, "uart1", "mt8377_pwm_ref", 25, MT8377_AXI_GATE),
+	GATE_PERI(UART2, "uart2", "mt8377_pwm_ref", 26, MT8377_AXI_GATE),
+	GATE_PERI(UART3, "uart3", "mt8377_pwm_ref", 27, MT8377_AXI_GATE),
 	GATE_PERI(I2C0, "i2c0", "mt8377_axi", 28, 0),
-	GATE_PERI(I2C1, "i2c1", "mt8377_axi", 29, 0),
-	GATE_PERI(I2C_DUAL, "i2c_dual", "mt8377_axi", 30, CLK_IGNORE_UNUSED),
-	GATE_PERI(AUXADC, "auxadc", "mt8377_axi_quarter", 31, 0),
+	GATE_PERI(I2C1, "i2c1", "mt8377_axi", 29, MT8377_AXI_GATE),
+	GATE_PERI(I2C_DUAL, "i2c_dual", "mt8377_axi", 30, CLK_IGNORE_UNUSED | MT8377_AXI_GATE),
+	GATE_PERI(AUXADC, "auxadc", "mt8377_axi_quarter", 31, MT8377_AXI_GATE),
 	GATE_MTK_FLAGS(CLK_MT8377_SEJ, "mt8377_sej", NULL, &mt8377_peri1_regs,
 		       0, &mtk_clk_gate_ops_no_setclr, 0),
 	GATE_MTK_FLAGS(CLK_MT8377_TRNG, "mt8377_trng", NULL, &mt8377_peri1_regs,

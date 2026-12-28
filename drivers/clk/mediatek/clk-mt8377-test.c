@@ -4057,9 +4057,24 @@ static void mt8377_cpu_dividers_test(struct kunit *test)
 
 static void mt8377_ddr_clock_test(struct kunit *test)
 {
+	static const struct {
+		u16 word;
+		unsigned long axi;
+		unsigned long ck;
+	} points[] = {
+		{ 0x2260, 151666666, 303333333 },
+		{ 0x46a0, 153833333, 307666666 },
+		{ 0x2360, 156000000, 312000000 },
+		{ 0x48a0, 158166666, 316333333 },
+		{ 0x2460, 160333333, 320666666 },
+		{ 0x4aa0, 162500000, 325000000 },
+		{ 0x4ba0, 164666666, 329333333 },
+		{ 0x4ca0, 166833333, 333666666 },
+	};
 	struct mt8377_pll_output ddr = {};
 	struct mt8377_pll mem = { .reg = MT8377_MEMPLL_CON0 };
 	unsigned long parent = 333666666;
+	unsigned int i;
 
 	ddr.base = (__force void __iomem *)kunit_kzalloc(test, SZ_1K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ddr.base);
@@ -4085,6 +4100,28 @@ static void mt8377_ddr_clock_test(struct kunit *test)
 	writew(0x26, ddr.base + MT8377_MEMPLL_CON1);
 	KUNIT_EXPECT_EQ(test, mt8377_ddr_rate(&ddr.hw, parent), 0UL);
 	KUNIT_EXPECT_EQ(test, readw(ddr.base + MT8377_MAINPLL_CON0), 0x4ca0);
+
+	/* Only the nominal pair authorizes cycling the MIPI reference. */
+	writew(0x16, ddr.base + MT8377_MEMPLL_CON1);
+	for (i = 0; i < ARRAY_SIZE(points); i++) {
+		writew(points[i].word, ddr.base + MT8377_MAINPLL_CON0);
+		KUNIT_EXPECT_EQ(test, mt8377_ddr_prepare(&ddr.hw), 0);
+		KUNIT_EXPECT_EQ(test, mt8377_pll_rate(&mem.hw, points[i].axi), points[i].ck);
+		KUNIT_EXPECT_EQ(test, mt8377_pll_rate(&mem.hw, points[i].axi + 1), 0UL);
+		KUNIT_EXPECT_EQ(test, mt8377_ddr_rate(&ddr.hw, points[i].ck), points[i].ck);
+		KUNIT_EXPECT_EQ(test, mt8377_ddr3_plls(points[i].word, 0x16, 0x1310, 0x16),
+				points[i].word == 0x4ca0);
+	}
+	writew(0x2460, ddr.base + MT8377_MAINPLL_CON0);
+	KUNIT_EXPECT_EQ(test, mt8377_pll_rate(&mem.hw, 166833333), 0UL);
+	KUNIT_EXPECT_EQ(test, mt8377_ddr_rate(&ddr.hw, parent), 0UL);
+	writew(0x1311, ddr.base + MT8377_MEMPLL_CON0);
+	KUNIT_EXPECT_EQ(test, mt8377_ddr_prepare(&ddr.hw), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, mt8377_pll_rate(&mem.hw, 160333333), 0UL);
+	writew(0x1310, ddr.base + MT8377_MEMPLL_CON0);
+	writew(0x4da0, ddr.base + MT8377_MAINPLL_CON0);
+	KUNIT_EXPECT_EQ(test, mt8377_pll_rate(&mem.hw, 169000000), 0UL);
+	KUNIT_EXPECT_EQ(test, mt8377_ddr_prepare(&ddr.hw), -EOPNOTSUPP);
 }
 
 static void mt8377_rosc_gate_test(struct kunit *test)
