@@ -34,6 +34,34 @@
 	dram_opp_table: opp-table-dram {
 		compatible = "operating-points-v2";
 
+		opp-303333333 {
+			opp-hz = /bits/ 64 <303333333>;
+		};
+
+		opp-307666666 {
+			opp-hz = /bits/ 64 <307666666>;
+		};
+
+		opp-312000000 {
+			opp-hz = /bits/ 64 <312000000>;
+		};
+
+		opp-316333333 {
+			opp-hz = /bits/ 64 <316333333>;
+		};
+
+		opp-320666666 {
+			opp-hz = /bits/ 64 <320666666>;
+		};
+
+		opp-325000000 {
+			opp-hz = /bits/ 64 <325000000>;
+		};
+
+		opp-329333333 {
+			opp-hz = /bits/ 64 <329333333>;
+		};
+
 		opp-333666666 {
 			opp-hz = /bits/ 64 <333666666>;
 		};
@@ -306,6 +334,13 @@
 
 &gpu {
 	status = "okay";
+};
+
+/* AXI follows DDR3. Only the two independent GPU parents stay at their OPPs. */
+&gpu_opp_table {
+	opp-166833333 {
+		status = "disabled";
+	};
 };
 
 &dpi {

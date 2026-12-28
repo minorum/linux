@@ -143,6 +143,19 @@
 			#clock-cells = <1>;
 		};
 
+		sram@f0008000 {
+			compatible = "mmio-sram";
+			reg = <0xf0008000 0x6000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0xf0008000 0x6000>;
+
+			dram_sram: dram-sram@0 {
+				reg = <0 0x2000>;
+				pool;
+			};
+		};
+
 		emi: memory-controller@c0003000 {
 			compatible = "mediatek,mt8377-emi";
 			reg = <0xc0003000 0x1000>;
@@ -157,8 +170,10 @@
 			compatible = "mediatek,mt8377-dramc";
 			reg = <0xc0004000 0x1000>;
 			clocks = <&apmixedsys CLK_MT8377_DDR>,
-				 <&apmixedsys CLK_MT8377_MEMPLL>;
-			clock-names = "dram", "mempll";
+				 <&apmixedsys CLK_MT8377_MEMPLL>,
+				 <&apmixedsys CLK_MT8377_MAINPLL>;
+			clock-names = "dram", "mempll", "mainpll";
+			sram = <&dram_sram>;
 			devfreq-events = <&emi>;
 		};
 
