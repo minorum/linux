@@ -56,6 +56,7 @@ struct pwm_mediatek_of_data {
  * @clk_top: the top clock generator
  * @clk_main: the clock used by PWM core
  * @soc: pointer to chip's platform data
+ * @variable_rate: protect the shared AXI parent while a consumer owns a channel
  * @clk_pwms: the clock and clkrate used by each PWM channel
  */
 struct pwm_mediatek_chip {
@@ -63,6 +64,7 @@ struct pwm_mediatek_chip {
 	struct clk *clk_top;
 	struct clk *clk_main;
 	const struct pwm_mediatek_of_data *soc;
+	bool variable_rate;
 	struct {
 		struct clk *clk;
 		unsigned long rate;
@@ -78,10 +80,34 @@ to_pwm_mediatek_chip(struct pwm_chip *chip)
 static int pwm_mediatek_request(struct pwm_chip *chip, struct pwm_device *pwm)
 {
 	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
+	struct clk *clk = pc->clk_pwms[pwm->hwpwm].clk;
+	unsigned long rate;
+	int ret;
 
 	if (pc->soc->valid_pwms && !(pc->soc->valid_pwms & BIT(pwm->hwpwm)))
 		return -EOPNOTSUPP;
+	if (!pc->variable_rate)
+		return 0;
+
+	/* AXI/4 can have changed since probe or the preceding request. */
+	ret = clk_rate_exclusive_get(clk);
+	if (ret)
+		return ret;
+	rate = clk_get_rate(clk);
+	if (!rate || rate > NSEC_PER_SEC) {
+		clk_rate_exclusive_put(clk);
+		return -EINVAL;
+	}
+	pc->clk_pwms[pwm->hwpwm].rate = rate;
 	return 0;
+}
+
+static void pwm_mediatek_free(struct pwm_chip *chip, struct pwm_device *pwm)
+{
+	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
+
+	if (pc->variable_rate)
+		clk_rate_exclusive_put(pc->clk_pwms[pwm->hwpwm].clk);
 }
 
 static int pwm_mediatek_clk_enable(struct pwm_mediatek_chip *pc,
@@ -423,6 +449,7 @@ out:
 
 static const struct pwm_ops pwm_mediatek_ops = {
 	.request = pwm_mediatek_request,
+	.free = pwm_mediatek_free,
 	.sizeof_wfhw = sizeof(struct pwm_mediatek_waveform),
 	.round_waveform_tohw = pwm_mediatek_round_waveform_tohw,
 	.round_waveform_fromhw = pwm_mediatek_round_waveform_fromhw,
@@ -491,6 +518,8 @@ static int pwm_mediatek_probe(struct platform_device *pdev)
 	pc = to_pwm_mediatek_chip(chip);
 
 	pc->soc = soc;
+	pc->variable_rate = IS_ENABLED(CONFIG_MTK_MT8377_DDR_DFS) &&
+			    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt8377-pwm");
 
 	pc->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(pc->regs))
@@ -516,6 +545,8 @@ static int pwm_mediatek_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, PTR_ERR(pc->clk_pwms[i].clk),
 					     "Failed to get %s clock\n", name);
 
+		if (pc->variable_rate)
+			continue;
 		ret = devm_clk_rate_exclusive_get(&pdev->dev, pc->clk_pwms[i].clk);
 		if (ret)
 			return dev_err_probe(&pdev->dev, ret,
