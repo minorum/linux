@@ -141,32 +141,12 @@ static void mt8377_smi_invalidate_selectors(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(end), 0x44666000U);
 }
 
-static void mt8377_smi_filter_conflict(struct kunit *test)
-{
-	struct mtk_smi_larb *larb = test->priv;
-	struct mtk_smi *common = dev_get_drvdata(larb->smi_common_dev);
-	void __iomem *first = common->base + MT8377_SMI_L1ARB(1);
-	void __iomem *last = common->base + MT8377_SMI_L1ARB(3);
-
-	common->bw_filter[1] = MT8377_SMI_BW_ENABLE | 10;
-	common->bw_filter[3] = MT8377_SMI_BW_ENABLE | 18;
-	writel(MT8377_SMI_BW_ENABLE | 5, last);
-	KUNIT_EXPECT_EQ(test, mt8377_smi_restore_filters(common), -EBUSY);
-	KUNIT_EXPECT_EQ(test, readl(first), 0U);
-	KUNIT_EXPECT_EQ(test, readl(last), MT8377_SMI_BW_ENABLE | 5);
-	writel(0, last);
-	KUNIT_ASSERT_EQ(test, mt8377_smi_restore_filters(common), 0);
-	KUNIT_EXPECT_EQ(test, readl(first), common->bw_filter[1]);
-	KUNIT_EXPECT_EQ(test, readl(last), common->bw_filter[3]);
-}
-
 static struct kunit_case mt8377_smi_test_cases[] = {
 	KUNIT_CASE(mt8377_smi_direct_resume),
 	KUNIT_CASE(mt8377_smi_component_resume),
 	KUNIT_CASE(mt8377_smi_active_route),
 	KUNIT_CASE(mt8377_smi_inherited_route),
 	KUNIT_CASE(mt8377_smi_invalidate_selectors),
-	KUNIT_CASE(mt8377_smi_filter_conflict),
 	{}
 };
 

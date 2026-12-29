@@ -16,7 +16,6 @@
 struct device *mtk_smi_larb_get(struct device *dev);
 int mt8377_smi_invalidate(struct device *dev, u32 start, u32 end);
 int mt8377_smi_set_mmu(struct device *dev, u32 old, u32 ports);
-int mt8377_smi_set_bw(struct device *dev, unsigned int id, u32 bw, unsigned long rate);
 
 static inline int mtk_smi_larb_link(struct device *dev)
 {

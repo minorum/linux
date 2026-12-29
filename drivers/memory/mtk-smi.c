@@ -128,10 +128,6 @@ static const char * const mt8377_larb2_clks[] = {
 #define MT8377_SMI_MMU_START		0x808
 #define MT8377_SMI_MMU_END		0x80c
 
-#define MT8377_SMI_L1ARB(n)		(0xa04 + 4 * (n))
-#define MT8377_SMI_BW_ENABLE		BIT(8)
-#define MT8377_SMI_BW_GRANTS		128
-
 /* larbs: Require apb/smi clocks while gals is optional. */
 static const char * const mtk_smi_larb_clks[] = {"apb", "smi", "gals"};
 #define MTK_SMI_LARB_REQ_CLK_NR		2
@@ -166,7 +162,6 @@ struct mtk_smi_larb_gen {
 
 struct mtk_smi {
 	struct mt8377_pmu		*pmu;
-	u32				bw_filter[4];
 	struct device			*dev;
 	unsigned int			clk_num;
 	struct clk_bulk_data		clks[MTK_SMI_CLK_NR_MAX];
@@ -668,78 +663,6 @@ int mt8377_smi_invalidate(struct device *dev, u32 start, u32 end)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mt8377_smi_invalidate);
-
-/*
- * The level-one arbiter grants N/128 of the 64-bit AXI port. The soft
- * filter allows spare bandwidth to be used. Do not select a hard cap or
- * change the global priority sideband. The ICC core serializes updates.
- */
-static int mt8377_smi_filter(struct mtk_smi *common, unsigned int id, u32 bw,
-			     unsigned long rate)
-{
-	u32 grants, value = 0, old = common->bw_filter[id];
-	void __iomem *reg = common->base + MT8377_SMI_L1ARB(id);
-	int ret;
-
-	if (bw) {
-		u64 capacity = (u64)rate * MT8377_SMI_AXI_BYTES;
-		u64 bytes = (u64)bw * 1000;
-
-		if (bytes > capacity)
-			return -ERANGE;
-		grants = DIV64_U64_ROUND_UP(bytes * MT8377_SMI_BW_GRANTS, capacity);
-		value = MT8377_SMI_BW_ENABLE | grants;
-	}
-
-	ret = mt8377_write_filter(reg, old, value);
-	if (!ret)
-		common->bw_filter[id] = value;
-	return ret;
-}
-
-/* Only restore active Linux votes, and only from the disabled state. */
-static int mt8377_smi_restore_filters(struct mtk_smi *common)
-{
-	static const u32 disabled[ARRAY_SIZE(common->bw_filter)];
-	unsigned int stride = MT8377_SMI_L1ARB(1) - MT8377_SMI_L1ARB(0);
-	unsigned long missing = 0;
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(common->bw_filter); i++) {
-		void __iomem *reg = common->base + MT8377_SMI_L1ARB(i);
-		u32 vote = common->bw_filter[i], current_vote;
-
-		if (!vote)
-			continue;
-		current_vote = readl(reg);
-		if (current_vote == vote)
-			continue;
-		if (current_vote)
-			return -EBUSY;
-		missing |= BIT(i);
-	}
-
-	return mt8377_restore_filters(common->base + MT8377_SMI_L1ARB(0), stride,
-				       missing, disabled, common->bw_filter);
-}
-
-int mt8377_smi_set_bw(struct device *dev, unsigned int id, u32 bw, unsigned long rate)
-{
-	struct mtk_smi *common = dev_get_drvdata(dev);
-	int ret;
-
-	if (!common || common->plat->type != MTK_SMI_MT8377 ||
-	    id >= ARRAY_SIZE(common->bw_filter))
-		return -EINVAL;
-
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret < 0)
-		return ret;
-	ret = mt8377_smi_filter(common, id, bw, rate);
-	pm_runtime_put(dev);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(mt8377_smi_set_bw);
 
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt2701 = {
 	.port_in_larb = {
@@ -1441,10 +1364,7 @@ static int __maybe_unused mtk_smi_common_resume(struct device *dev)
 		return ret;
 
 	if (common->plat->type != MTK_SMI_GEN2) {
-		if (common->plat->type == MTK_SMI_MT8377)
-			ret = mt8377_smi_restore_filters(common);
-		if (!ret)
-			ret = mt8377_pmu_resume(common->pmu);
+		ret = mt8377_pmu_resume(common->pmu);
 		if (ret)
 			clk_bulk_disable_unprepare(common->clk_num, common->clks);
 		return ret;

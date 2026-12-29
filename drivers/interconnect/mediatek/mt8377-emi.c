@@ -19,6 +19,16 @@
 #define EMI_ARB_SOFT		BIT(14)
 #define EMI_ARB_FILTER		BIT(12)
 #define EMI_ARB_BW		GENMASK(5, 0)
+#define EMI_ARB_RD_LATENCY	GENMASK(23, 16)
+#define EMI_ARB_WR_LATENCY	GENMASK(31, 24)
+#define EMI_ARB_LATENCY(wr, rd)	((wr) << 24 | (rd) << 16)
+#define EMI_ARBI		0x140
+/*
+ * Arbitration weights, higher wins: urgent (ULTRA), expired (AGE) and nearly
+ * expired (URGENT) requests, then masters within their share (LIMIT), page
+ * hits and hidden or distant page misses. Zero ignores all of these.
+ */
+#define EMI_ARBI_PRIORITY	(8 << 0 | 8 << 4 | 4 << 8 | 2 << 12 | 1 << 16 | 8 << 20 | 1 << 24)
 
 static const struct {
 	const char *name;
@@ -81,6 +91,17 @@ static const u8 mt8377_master_node[EMI_NR_MASTERS] = {
 	[6] = MT8377_MASTER_MM,
 };
 
+/*
+ * A request turns urgent after 4 * n + 3 cycles. The reset value of zero
+ * makes every CPU and multimedia request urgent on arrival, which defeats
+ * the arbiter and starves scanout while the GPU reads small bursts.
+ */
+static const u32 mt8377_latency[EMI_NR_MASTERS] = {
+	[0] = EMI_ARB_LATENCY(0x80U, 0x08U),	/* CPU: 515 write, 35 read */
+	[6] = EMI_ARB_LATENCY(0x40U, 0x40U),	/* MM: 259 both ways */
+};
+
+/* The bandwidth and latency fields share one word. Zero @bw drops the filter. */
 static int mt8377_emi_filter(struct mt8377_emi *emi, unsigned int id, u32 bw)
 {
 	u32 value = emi->initial_arb[id];
@@ -93,6 +114,9 @@ static int mt8377_emi_filter(struct mt8377_emi *emi, unsigned int id, u32 bw)
 		capacity = min(capacity, (u64)(clk_get_rate(emi->axi) / 500) * EMI_BYTES_PER_CYCLE);
 	if (bw > capacity)
 		return -ERANGE;
+
+	if (mt8377_latency[id])
+		value = (value & ~(EMI_ARB_RD_LATENCY | EMI_ARB_WR_LATENCY)) | mt8377_latency[id];
 
 	/* Leave hard limits, disabled accounting and other filter owners alone. */
 	if (bw) {
@@ -154,17 +178,13 @@ static int mt8377_set_bw(struct icc_node *src, struct icc_node *dst)
 		unsigned long rate = clk_get_rate(emi->axi);
 		u64 total = (u64)max(smi->avg_bw, smi->peak_bw) * 1000;
 
-		/* All four LARBs share one AXI output. */
-		if (total > (u64)rate * MT8377_SMI_AXI_BYTES)
-			return -ERANGE;
-
-		if (src == smi)
-			return 0;
-
-		for (i = MT8377_MASTER_LARB0; i <= MT8377_MASTER_LARB3; i++)
-			if (src == data->nodes[i])
-				return mt8377_smi_set_bw(emi->smi, i - MT8377_MASTER_LARB0,
-							 max(src->avg_bw, src->peak_bw), rate);
+		/*
+		 * All four LARBs share one AXI output. Check its capacity but
+		 * leave the per-LARB limiters off: they lower the priority of
+		 * a LARB above its share, so a vote would throttle its owner
+		 * in favour of every LARB without one.
+		 */
+		return total > (u64)rate * MT8377_SMI_AXI_BYTES ? -ERANGE : 0;
 	}
 	if (dst == data->nodes[MT8377_EMI]) {
 		for (i = 0; i < EMI_NR_MASTERS; i++)
@@ -210,6 +230,12 @@ static int mt8377_emi_check(struct device *dev, bool resume)
 				       missing, emi->initial_arb, emi->arb);
 }
 
+static int mt8377_emi_set_priority(struct mt8377_emi *emi)
+{
+	writel(EMI_ARBI_PRIORITY, emi->base + EMI_ARBI);
+	return readl(emi->base + EMI_ARBI) == EMI_ARBI_PRIORITY ? 0 : -EIO;
+}
+
 static int mt8377_emi_suspend(struct device *dev)
 {
 	struct mt8377_emi *emi = dev_get_drvdata(dev);
@@ -228,6 +254,9 @@ static int mt8377_emi_resume(struct device *dev)
 	int ret;
 
 	ret = mt8377_emi_check(dev, true);
+	if (ret)
+		return ret;
+	ret = mt8377_emi_set_priority(emi);
 	if (ret)
 		return ret;
 	return mt8377_pmu_resume(emi->pmu);
@@ -344,6 +373,16 @@ static int mt8377_emi_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "SMI bandwidth control unavailable\n");
 
 	emi->max_khz = dram->scaling_max_freq / 1000;
+	for (i = 0; i < EMI_NR_MASTERS; i++) {
+		if (!mt8377_latency[i])
+			continue;
+		ret = mt8377_emi_filter(emi, i, 0);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot set EMI master %d latency\n", i);
+	}
+	ret = mt8377_emi_set_priority(emi);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot set EMI priorities\n");
 	ret = dev_pm_qos_add_request(dram->dev.parent, &emi->min_freq,
 				     DEV_PM_QOS_MIN_FREQUENCY, 0);
 	if (ret < 0)
