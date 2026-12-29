@@ -120,6 +120,8 @@ static const char * const mt8377_larb2_clks[] = {
 #define MT8377_SMI_LARB_CON		0x010
 #define MT8377_SMI_LARB_CON_SET		0x014
 #define MT8377_SMI_LARB_DCM		BIT(11)
+#define MT8377_SMI_LARB_HPULTRA		BIT(1)
+#define MT8377_SMI_LARB_DISPLAY		1
 #define MT8377_SMI_MMUEN0		0x200
 #define MT8377_SMI_MMUEN1		0x204
 #define MT8377_SMI_MMU_INV		0x804
@@ -556,23 +558,23 @@ static const u8 mtk_smi_larb_clamp_port_mt8188[MTK_LARB_NR_MAX] = {
 	[20]	= BIT(3), /* larb17b */
 };
 
-static int mt8377_smi_larb_dcm(void __iomem *base)
+static int mt8377_smi_larb_enable(void __iomem *base, u32 bits)
 {
 	u32 con = readl(base + MT8377_SMI_LARB_CON);
 
-	if (con & MT8377_SMI_LARB_DCM)
+	if ((con & bits) == bits)
 		return 0;
 
 	/* CON_SET only changes the requested bits. Leave arbitration alone. */
-	writel(MT8377_SMI_LARB_DCM, base + MT8377_SMI_LARB_CON_SET);
-	con |= MT8377_SMI_LARB_DCM;
+	writel(bits, base + MT8377_SMI_LARB_CON_SET);
+	con |= bits;
 	return readl(base + MT8377_SMI_LARB_CON) == con ? 0 : -EIO;
 }
 
 static int mtk_smi_larb_config_port_mt8377(struct device *dev)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
-	u32 ports, high = 0;
+	u32 ports, high = 0, bits = MT8377_SMI_LARB_DCM;
 	int ret;
 
 	/* No reset pulse on a bus master. Check before accessing its ports. */
@@ -589,7 +591,11 @@ static int mtk_smi_larb_config_port_mt8377(struct device *dev)
 		dev_err(dev, "unexpected M4U port mask %08x%08x\n", high, ports);
 		return -EBUSY;
 	}
-	return mt8377_smi_larb_dcm(larb->base);
+
+	/* Pass on the urgent request that the DPI raises as its FIFO drains. */
+	if (larb->larbid == MT8377_SMI_LARB_DISPLAY)
+		bits |= MT8377_SMI_LARB_HPULTRA;
+	return mt8377_smi_larb_enable(larb->base, bits);
 }
 
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt8377 = {

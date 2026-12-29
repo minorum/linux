@@ -43,7 +43,7 @@ static int mt8377_smi_test_init(struct kunit *test)
 	larb->smi.clks[0].clk = clk;
 	larb->smi.clk_num = 1;
 	/* RAM does not model the write-one-to-set alias. */
-	writel(MT8377_SMI_LARB_DCM, larb->base + MT8377_SMI_LARB_CON);
+	writel(MT8377_SMI_LARB_DCM | MT8377_SMI_LARB_HPULTRA, larb->base + MT8377_SMI_LARB_CON);
 	test->priv = larb;
 
 	return 0;
