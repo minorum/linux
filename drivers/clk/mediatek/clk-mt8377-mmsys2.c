@@ -23,6 +23,11 @@
 #define MMSYS2_AXI		0x400
 #define MMSYS2_AXI_MFG		BIT(2)
 #define MMSYS2_AXI_AUDIO	BIT(3)
+#define MMSYS2_MFG_PROTECT	0x404
+#define MMSYS2_PROT_REQ		BIT(0)
+#define MMSYS2_PROT_IDLE	BIT(16)
+#define MMSYS2_PROT_READY	BIT(17)
+#define MMSYS2_PROTECTED	(MMSYS2_PROT_REQ | MMSYS2_PROT_IDLE | MMSYS2_PROT_READY)
 #define MMSYS2_MFG_CORE_CLK	0x504
 #define MMSYS2_MFG_CORE_CLK_MASK	GENMASK(2, 0)
 #define MMSYS2_MFG_CORE_DCM	BIT(2)
@@ -157,9 +162,9 @@ static int mt8377_mm2_restore(struct mt8377_mmsys2 *mm, u32 way, u32 gates, u32 
 	return ret;
 }
 
-static int mt8377_mmsys2_gpu_prepare(struct clk_hw *hw)
+/* Select the source, then open the gates and the AXI way. */
+static int mt8377_mm2_gpu_start(struct mt8377_mmsys2 *mm)
 {
-	struct mt8377_mmsys2 *mm = container_of(hw, struct mt8377_mmsys2, hw);
 	unsigned int source, status, old, axi;
 	int ret;
 
@@ -220,9 +225,22 @@ static int mt8377_mmsys2_gpu_prepare(struct clk_hw *hw)
 	if (!ret)
 		ret = regmap_read_poll_timeout(mm->map, MMSYS2_AXI, status,
 					       status & MMSYS2_AXI_MFG, 5, 1000);
-	if (!ret)
-		ret = mt8377_gdc_enable(mm);
 	if (ret && mt8377_mm2_restore(mm, MMSYS2_AXI_MFG, old, axi))
+		return -EIO;
+
+	return ret;
+}
+
+static int mt8377_mmsys2_gpu_prepare(struct clk_hw *hw)
+{
+	struct mt8377_mmsys2 *mm = container_of(hw, struct mt8377_mmsys2, hw);
+	int ret;
+
+	ret = mt8377_mm2_gpu_start(mm);
+	if (ret)
+		return ret;
+	ret = mt8377_gdc_enable(mm);
+	if (ret && mt8377_mm2_restore(mm, MMSYS2_AXI_MFG, MMSYS2_CG_GPU, 0))
 		return -EIO;
 
 	return ret;
@@ -244,17 +262,59 @@ static u8 mt8377_mmsys2_gpu_get_parent(struct clk_hw *hw)
 	return mm->parent;
 }
 
+/* Request or release the bus protection of the GPU's register port. */
+static int mt8377_mm2_gpu_protect(struct mt8377_mmsys2 *mm, bool on)
+{
+	u32 want = on ? MMSYS2_PROTECTED : MMSYS2_PROT_IDLE;
+	u32 status;
+	int ret;
+
+	ret = regmap_write(mm->map, MMSYS2_MFG_PROTECT, on ? MMSYS2_PROT_REQ : 0);
+	if (ret)
+		return ret;
+	return regmap_read_poll_timeout(mm->map, MMSYS2_MFG_PROTECT, status,
+					status == want, 1, 100);
+}
+
+/*
+ * The mux may only switch with the GPU's gates and AXI way closed. A running
+ * clock stops for the switch, so its consumer must have the GPU idle and keep
+ * off its registers: a CPU access in between hangs the SoC.
+ */
 static int mt8377_mmsys2_gpu_set_parent(struct clk_hw *hw, u8 index)
 {
 	struct mt8377_mmsys2 *mm = container_of(hw, struct mt8377_mmsys2, hw);
+	u8 old = mm->parent;
+	int ret;
 
-	/*
-	 * CLK_SET_PARENT_GATE and CLK_SET_RATE_GATE exclude a prepared GPU.
-	 * MM2 loses state and unprepare restores the inherited selection.
-	 * Apply the new selection on the next prepare before opening gates.
-	 */
+	if (!clk_hw_is_prepared(hw)) {
+		/* The next prepare applies it: MM2 may lose state until then. */
+		mm->parent = index;
+		return 0;
+	}
+
+	ret = mt8377_mm2_gpu_protect(mm, true);
+	if (ret)
+		goto release;
+	ret = mt8377_mm2_restore(mm, MMSYS2_AXI_MFG, MMSYS2_CG_GPU, 0);
+	if (ret)
+		return ret;
 	mm->parent = index;
-	return 0;
+	ret = mt8377_mm2_gpu_start(mm);
+	if (ret) {
+		mm->parent = old;
+		/* Without a clock, leave the port held. */
+		if (mt8377_mm2_gpu_start(mm)) {
+			WRITE_ONCE(mm->gate_failed, true);
+			return -EIO;
+		}
+	}
+release:
+	if (mt8377_mm2_gpu_protect(mm, false)) {
+		WRITE_ONCE(mm->gate_failed, true);
+		return -EIO;
+	}
+	return ret;
 }
 
 static unsigned long mt8377_mmsys2_gpu_rate(struct clk_hw *hw, unsigned long parent)
@@ -375,7 +435,6 @@ static int mt8377_mmsys2_probe(struct platform_device *pdev)
 	struct clk_parent_data parents[3] = { [0].index = 0, [2].index = 2 };
 	struct clk_init_data init = {
 		.name = "mt8377_mmsys2_gpu",
-		.flags = CLK_SET_PARENT_GATE | CLK_SET_RATE_GATE,
 		.ops = &mt8377_mmsys2_gpu_ops,
 		.parent_data = parents,
 		.num_parents = 1,
