@@ -310,10 +310,13 @@ static void vm_pd_unload(struct pvrsgx_device *sdev, struct pvrsgx_mmu *mmu)
 		return;
 	if (IS_ENABLED(CONFIG_PM) && pm_runtime_get_if_active(dev) <= 0)
 		return;
+	/* Not in the middle of a reset or a change of the core clock's rate. */
+	mutex_lock(&sdev->reset_lock);
 	if (READ_ONCE(sdev->powered) && sgx_rd(sdev, SGX_CR_BIF_DIR_LIST_BASE0) == pd) {
 		drm_dbg_driver(&sdev->base, "list 0 still on a released VM's directory\n");
 		sgx_wr(sdev, SGX_CR_BIF_DIR_LIST_BASE0, pvrsgx_mmu_pd_addr(sdev->kernel_mmu));
 	}
+	mutex_unlock(&sdev->reset_lock);
 	if (IS_ENABLED(CONFIG_PM))
 		pm_runtime_put(dev);
 }

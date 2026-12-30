@@ -49,7 +49,9 @@ static int status_show(struct seq_file *m, void *unused)
 	/* -EINVAL: runtime PM is off and the device always on. */
 	awake = pm_runtime_get_if_active(sdev->base.dev);
 	seq_buf_init(&sb, buf, SZ_4K);
+	mutex_lock(&sdev->reset_lock);
 	pvrsgx_dump_status(&sb, sdev, awake > 0 || awake == -EINVAL);
+	mutex_unlock(&sdev->reset_lock);
 	if (awake > 0)
 		pm_runtime_put(sdev->base.dev);
 	drm_dev_exit(idx);
