@@ -256,5 +256,4 @@ quiet_cmd_hdrtest = HDRTEST $(patsubst %.hdrtest,%.h,$@)
 
 $(obj)/%.hdrtest: $(src)/%.h FORCE
 	$(call if_changed_dep,hdrtest)
-obj-$(CONFIG_DRM_POWERVR_SGX) += powervr-sgx.o
-obj-$(CONFIG_DRM_POWERVR_SGX_SHARED) += powervr-sgx-shared/
+obj-$(CONFIG_DRM_POWERVR_SGX) += powervr_sgx/

@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright © 2026 Joseph Telaak
+
+config DRM_POWERVR_SGX
+	tristate "PowerVR SGX5xx (SGX545: Intel CE5300, Cedarview, Clover Trail)"
+	depends on DRM && (PCI || OF) && MMU && PAGE_SIZE_4KB && (X86 || ARM || COMPILE_TEST)
+	select DRM_EXEC
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_GPUVM
+	select DRM_SCHED
+	select CRC32
+	select FW_LOADER
+	select WANT_DEV_COREDUMP
+	# The tests are built into the driver's objects: their helpers follow it.
+	select DRM_KUNIT_TEST_HELPERS if DRM_POWERVR_SGX_KUNIT_TEST != n
+	help
+	  Render-only DRM driver for PowerVR SGX5xx GPUs. It supports the
+	  SGX545 of the Intel Atom CE5300 media processors, where the GPU is
+	  its own PCI function (8086:089b), of Cedarview (GMA3600/3650,
+	  with DRM_POWERVR_SGX_GMA500), and of Clover Trail (Atom Z2760,
+	  8086:08cf), where the GPU shares the display engine's BAR with no
+	  display driver of its own. The GPU runs a microkernel loaded with
+	  request_firmware().
+
+	  On Clover Trail the driver keeps the graphics island powered for as
+	  long as it is bound and refuses system sleep: ACPI does not power the
+	  island, the P-Unit's APM block does, and that hand-over does not
+	  exist yet. Remove the module before suspending.
+
+	  Not compatible with the out-of-tree PowerVR services driver
+	  (SGX545_CE): bind one or the other.
+
+	  If M is selected the module will be called powervr_sgx.
+
+config DRM_POWERVR_SGX_GMA500
+	bool "Cedarview SGX545, behind gma500"
+	depends on DRM_POWERVR_SGX && DRM_GMA500
+	select AUXILIARY_BUS
+	help
+	  Bind to the SGX545 of the Atom D2000/N2000 (Cedarview) GPU. There
+	  the SGX shares a PCI function with the display, which gma500
+	  drives; gma500 publishes the SGX as an auxiliary device, hands it
+	  the register mapping and forwards its interrupt.
+
+	  Say Y if this kernel runs on a Cedarview machine.
+
+config DRM_POWERVR_SGX_OF
+	bool "SGX on device tree SoCs (TI OMAP3630 SGX530, Allwinner A31)"
+	depends on DRM_POWERVR_SGX && OF
+	select DEVFREQ_GOV_PERFORMANCE if PM_DEVFREQ
+	help
+	  Bind to an SGX described by the img,powervr-sgx device tree
+	  binding. Only parts whose GPU node sits in a ti-sysc module, which
+	  clocks and powers it, are handled: the OMAP3630's SGX530. Its
+	  clients aren't isolated from the firmware or from each other, so
+	  the driver runs it only with powervr_sgx.allow_unisolated=1, for
+	  bring-up. Dma-buf import isn't supported on ARM yet.
+
+	  The SGX544 (Allwinner A31) is experimental and left alone unless
+	  powervr_sgx.sgx544=1 asks for it. On the A31 it then runs the
+	  SGX544MP2: the open microkernel is loaded and started and the
+	  render node registered. Its client code is taken unvalidated and
+	  its clients are not isolated. powervr_sgx.sgx544_bringup=1 binds
+	  it instead with no microkernel and no render node: every runtime
+	  resume resets it and sets up its BIF and interrupt, and debugfs
+	  reads its registers, runs its event timer and starts one EDM task
+	  from a program written to it (edm_task, edm_code). =0 identifies
+	  the core and refuses it.
+
+	  The SGX531 of the MediaTek MT8377 is in bring-up and left alone
+	  unless powervr_sgx.sgx531=1 and powervr_sgx.allow_unisolated=1
+	  ask for it.
+
+	  With PM_DEVFREQ, a GPU node with an operating point table gets
+	  frequency scaling, and is a cooling device if it has cooling cells.
+
+	  Say N unless this kernel is for such an SoC.
+
+config DRM_POWERVR_SGX_SGX535
+	bool "Intel CE4100 SGX535 (experimental)"
+	depends on DRM_POWERVR_SGX && PCI
+	help
+	  Bind to the SGX535 of the Intel CE4100 media processor, its own
+	  PCI function (8086:2e5b). The core is experimental: the driver
+	  leaves it alone, without enabling the function, unless the module
+	  is loaded with powervr_sgx.sgx535=1. The microkernel then runs
+	  transfers; see docs/CORES.md for what works.
+
+	  Say N unless this kernel is for a CE4100.
+
+config DRM_POWERVR_SGX_EMU
+	bool "Emulated SGX544 and SGX530 (QEMU sgxemu, tools/sgxemu)"
+	depends on DRM_POWERVR_SGX
+	help
+	  Bind to the emulated SGX544 and SGX530 of tools/sgxemu: QEMU's
+	  sgxemu-pci function (QEMU's vendor ID, device 0x5440 for the
+	  SGX544, 0x5300 for the SGX530) on any PCI machine, and, with
+	  DRM_POWERVR_SGX_OF, the SGX544's "img,powervr-sgx544-emu" node on
+	  the ARM virt machine. No real hardware has any of these IDs. The
+	  emulated SGX545 needs none: it has the CE5300's own ID.
+
+	  Say N unless this kernel is a test guest for the emulator.
+
+config DRM_POWERVR_SGX_BRINGUP_PROBES
+	bool "Bring-up register probes for the PowerVR SGX5xx driver"
+	depends on DRM_POWERVR_SGX
+	help
+	  The module's bring-up register overrides: probe_init and
+	  probe_init_late (init writes),
+	  probe_xfer (transfer command words) and probe_xfer_regs
+	  (registers written before each transfer, with its wait,
+	  hand-over and log pseudo-registers); the SGX544's render
+	  experiments probe_04dc, probe_0424, probe_vis_log and
+	  probe_pds_event_offset; its TA experiments sgx544_ta_first_seq,
+	  sgx544_ta_kick_set, sgx544_ta_kick2_off, sgx544_ta_3d_base,
+	  sgx544_ta_bg_in_pb, sgx544_ta_dump_words, sgx544_ta_pb_pages,
+	  sgx544_ta_scene_regs, sgx544_ta_load_sel, sgx544_ta_scene_pre
+	  and sgx544_ta_render_dpm; sgx544_idle_dir,
+	  sgx544_idle_dir_wait_us and probe_list_3d (the directory lists
+	  around a job); probe_bif_inval_hold and probe_list_page*
+	  (directory cache and scratch pages); probe_mp_regs and
+	  probe_dump (more registers in an MP part's hang dump). A normal
+	  build carries none of them; say Y for a build that experiments
+	  with the registers a new core needs. They are debug overrides,
+	  off and empty by default, so nothing else changes with this
+	  option.
+
+	  For developers; if unsure, say N.
+
+config DRM_POWERVR_SGX_KUNIT_TEST
+	tristate "KUnit tests for the PowerVR SGX5xx driver" if !KUNIT_ALL_TESTS
+	depends on DRM_POWERVR_SGX && KUNIT
+	# Built into the driver: KUnit must be at least what the driver is.
+	depends on KUNIT=y || DRM_POWERVR_SGX=m
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests of the driver's firmware file checks (a well-formed
+	  image is accepted, and every malformed header, table and checksum
+	  is refused), of kernel-object teardown at unbind, of the core
+	  table, of the page tables' bus addresses (with and without a DMA
+	  offset), of a job's cache ranges, of a render target's tiling
+	  numbers and of the bring-up EDM task's runs, and a record of the
+	  SGX545's register writes and firmware structures that a change
+	  must leave as it is. The tests need no GPU.
+
+	  For developers; if unsure, say N.
