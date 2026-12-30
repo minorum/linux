@@ -237,14 +237,9 @@ static int mt8377_transition(struct generic_pm_domain *genpd, bool on)
 	if (!ret) {
 		if (!on)
 			mt8377_mm_clk_put(pd);
-		if (IS_ENABLED(CONFIG_DRM_POWERVR_SGX_SHARED_SGX531_PLUS_PM_CYCLE) &&
-		    pd->mask == BIT(MT8377_POWER_DOMAIN_MM2))
-			dev_info(pd->dev, "MM2 power %s readback: control %#x status %#x\n",
-				 on ? "on" : "off", readl(pd->control), readl(pd->status));
-		else
-			dev_dbg(pd->dev, "%s %s readback: control %#x status %#x\n",
-				genpd->name, on ? "on" : "off", readl(pd->control),
-				readl(pd->status));
+		dev_dbg(pd->dev, "%s %s readback: control %#x status %#x\n",
+			genpd->name, on ? "on" : "off", readl(pd->control),
+			readl(pd->status));
 		return 0;
 	}
 
